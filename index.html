@@ -1,0 +1,377 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CORSIKA 8 Console</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=Noto+Sans+JP:wght@400;500;700&family=Zen+Kaku+Gothic+New:wght@700;900&display=swap">
+<link rel="stylesheet" href="assets/app.css">
+</head>
+<body>
+
+<header class="top">
+  <div class="brand">
+    <span class="kicker">tanQ / 空気シャワーシミュレーション</span>
+    <h1>CORSIKA 8 Console</h1>
+  </div>
+  <div class="status" id="status" aria-live="polite">
+    <span class="pill" id="pill-server">サーバ: 確認中…</span>
+    <span class="pill" id="pill-sif">.sif</span>
+    <span class="pill" id="pill-apptainer">apptainer</span>
+    <span class="pill" id="pill-disk">ディスク</span>
+  </div>
+  <a class="toplink" href="../manual.html" target="_blank" rel="noopener">マニュアル ↗</a>
+</header>
+
+<div class="banner warn" id="banner-offline" hidden>
+  <b>サーバに接続できません。</b>
+  WSL のターミナルで <code>cd ~/corsika/console &amp;&amp; python3 server.py</code> を実行してから、このページを開き直してください。
+  それまでは右の「コマンド」をコピーしてターミナルに貼れば、同じ設定で手動実行できます。
+</div>
+
+<details class="fixed-note" id="fixed-note">
+  <summary>シミュレーション条件</summary>
+  <div class="fixed-grid" id="fixed-grid"></div>
+</details>
+
+<main class="layout">
+
+  <!-- ================= 左: 設定 ================= -->
+  <section class="col">
+
+    <div class="card">
+      <div class="card-h">
+        <h2>プリセット</h2>
+        <div class="row-tight">
+          <button type="button" class="btn small" id="preset-save">現在の設定を保存</button>
+          <button type="button" class="btn small" id="preset-manage">整理</button>
+        </div>
+      </div>
+      <div class="presets" id="presets"></div>
+    </div>
+
+    <form id="form" class="card" autocomplete="off" novalidate>
+
+      <h2>一次粒子</h2>
+      <div class="modes">
+        <label class="mode"><input type="radio" name="pmode" value="pdg" checked> 粒子（PDG）</label>
+        <label class="mode"><input type="radio" name="pmode" value="nucleus"> 原子核（Z / A）</label>
+      </div>
+      <div class="grid" id="pmode-pdg">
+        <div class="field">
+          <label for="opt-pdg-select">粒子</label>
+          <div class="row">
+            <select id="opt-pdg-select"></select>
+            <input type="number" id="opt-pdg" data-key="pdg" step="1" value="2212" class="narrow" aria-label="PDG コード">
+          </div>
+          <small class="help">右の数字が実際に渡る PDG コード</small>
+        </div>
+      </div>
+      <div class="grid" id="pmode-nucleus" hidden>
+        <div class="field">
+          <label for="opt-Z">原子番号 Z <span class="range">0〜26</span></label>
+          <input type="number" id="opt-Z" data-key="Z" min="0" max="26" step="1" value="26">
+        </div>
+        <div class="field">
+          <label for="opt-A">質量数 A <span class="range">1〜58</span></label>
+          <input type="number" id="opt-A" data-key="A" min="1" max="58" step="1" value="56">
+          <small class="help">鉄核なら Z=26, A=56</small>
+        </div>
+      </div>
+
+      <div class="modes">
+        <label class="mode"><input type="radio" name="emode" value="single" checked> 単一エネルギー</label>
+        <label class="mode"><input type="radio" name="emode" value="range"> 範囲からサンプリング</label>
+      </div>
+      <div class="grid" id="emode-single">
+        <div class="field">
+          <label for="opt-energy">一次エネルギー <span class="unit">GeV</span></label>
+          <input type="number" id="opt-energy" data-key="energy" min="0" step="any" value="1e3">
+          <small class="help">1e3 = 1 TeV（十数秒）、1e5 = 100 TeV（40 分前後）</small>
+        </div>
+      </div>
+      <div class="grid" id="emode-range" hidden>
+        <div class="field">
+          <label for="opt-energy-lo">下限 <span class="unit">GeV</span></label>
+          <input type="number" id="opt-energy-lo" data-key="energy_range" min="0" step="any" value="1e3">
+        </div>
+        <div class="field">
+          <label for="opt-energy-hi">上限 <span class="unit">GeV</span></label>
+          <input type="number" id="opt-energy-hi" min="0" step="any" value="1e5">
+        </div>
+        <div class="field">
+          <label for="opt-eslope">べき指数 eslope</label>
+          <input type="number" id="opt-eslope" data-key="eslope" step="any" value="-2.7">
+        </div>
+      </div>
+
+      <div class="grid">
+        <div class="field">
+          <label for="opt-zenith">天頂角 <span class="unit">°</span> <span class="range">0〜90</span></label>
+          <input type="number" id="opt-zenith" data-key="zenith" min="0" max="90" step="any" value="0">
+        </div>
+        <div class="field">
+          <label for="opt-azimuth">方位角 <span class="unit">°</span> <span class="range">0〜360</span></label>
+          <input type="number" id="opt-azimuth" data-key="azimuth" min="0" max="360" step="any" value="0">
+        </div>
+      </div>
+
+      <h2>出力</h2>
+      <div class="grid">
+        <div class="field span2">
+          <label for="opt-name">実行名（出力ディレクトリ名）</label>
+          <input type="text" id="opt-name" pattern="[A-Za-z0-9_][A-Za-z0-9_.\-]{0,63}" spellcheck="false">
+          <small class="help">~/corsika8/runs/&lt;名前&gt; に出力。英数字と _ . - のみ</small>
+        </div>
+        <div class="field">
+          <label for="opt-nevent">シャワー本数 N</label>
+          <input type="number" id="opt-nevent" data-key="nevent" min="1" step="1" value="1">
+        </div>
+        <div class="field">
+          <label for="opt-seed">乱数種 <span class="range">0 以上</span></label>
+          <div class="row">
+            <input type="number" id="opt-seed" data-key="seed" min="0" step="1">
+            <button type="button" class="btn small" id="reseed" title="振り直す">↻</button>
+          </div>
+          <small class="help">0 は「毎回ランダム」の意味。自動で採番しています</small>
+        </div>
+        <div class="field">
+          <label for="opt-verbosity">ログの詳細度</label>
+          <select id="opt-verbosity" data-key="verbosity">
+            <option>warn</option><option selected>info</option><option>debug</option><option>trace</option>
+          </select>
+        </div>
+        <div class="field checks">
+          <label class="chk"><input type="checkbox" id="opt-compress" data-key="compress"> 出力を tarball に固める</label>
+          <label class="chk"><input type="checkbox" id="opt-disable_interaction_histograms" data-key="disable_interaction_histograms"> 相互作用ヒストグラムを出さない</label>
+        </div>
+      </div>
+
+      <details class="group" id="group-physics">
+        <summary>物理モデル <span class="muted">-M / -T / ニュートリノ / force-*</span></summary>
+        <div class="grid"></div>
+      </details>
+      <details class="group" id="group-cuts">
+        <summary>カットとジオメトリ <span class="muted">--emcut ほか</span></summary>
+        <div class="grid"></div>
+      </details>
+      <details class="group" id="group-thin">
+        <summary>間引きと電波 <span class="muted">--emthin / --ring</span></summary>
+        <div class="grid"></div>
+      </details>
+    </form>
+
+    <div class="card">
+      <div class="card-h">
+        <h2>まとめて流す</h2>
+        <label class="chk"><input type="checkbox" id="batch-on"> バッチモード</label>
+      </div>
+      <p class="cap">上の設定のまま、<b>種だけ変えて</b>複数本を投入します。名前は <code>&lt;実行名&gt;_001</code> のように連番になります。</p>
+      <div class="grid" id="batch-fields" hidden>
+        <div class="field">
+          <label for="batch-count">本数 <span class="range">1〜200</span></label>
+          <input type="number" id="batch-count" min="1" max="200" step="1" value="10">
+        </div>
+        <div class="field">
+          <label for="batch-seed">開始の種</label>
+          <input type="number" id="batch-seed" min="0" step="1" value="1">
+        </div>
+        <div class="field">
+          <label for="batch-step">種の刻み</label>
+          <input type="number" id="batch-step" step="1" value="1">
+        </div>
+        <div class="field">
+          <label>同時実行</label>
+          <div class="static" id="batch-conc">—</div>
+          <small class="help">上限を超えた分は順番待ちになります</small>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= 右: 実行 ================= -->
+  <section class="col">
+
+    <div class="card">
+      <div class="card-h">
+        <h2>コマンド</h2>
+        <button type="button" class="btn small" id="copy">コピー</button>
+      </div>
+      <pre class="cmd" id="cmd"></pre>
+      <div class="meta"><span id="estimate" class="muted"></span></div>
+      <div class="errors" id="errors" hidden></div>
+      <div class="actions">
+        <button type="button" class="btn primary" id="run">実行</button>
+        <button type="button" class="btn danger" id="cancel" disabled>中止</button>
+        <label class="chk small"><input type="checkbox" id="notify"> 終わったら通知</label>
+        <span class="msg" id="run-msg"></span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-h">
+        <h2>ログ <span class="mono muted" id="log-name"></span></h2>
+        <div class="row-tight">
+          <input type="search" id="log-grep" placeholder="絞り込み（正規表現）" class="mini">
+          <button type="button" class="btn small" id="log-clear" title="絞り込みを解除">×</button>
+          <a class="btn small" id="log-dl" href="#" download>保存</a>
+          <label class="chk small"><input type="checkbox" id="autoscroll" checked> 追従</label>
+        </div>
+      </div>
+      <pre class="log" id="log" aria-live="off">（実行を開始するか、履歴の「ログ」を押すとここに出ます）</pre>
+    </div>
+
+  </section>
+</main>
+
+<!-- ================= プロット設定 ================= -->
+<details class="card wide" id="plotcard">
+  <summary class="card-sum">
+    <h2>プロット設定</h2>
+    <span class="muted">図の種類・粒子種・範囲・解像度。履歴の「プロット生成」に反映されます</span>
+  </summary>
+
+  <div class="pgrid">
+    <div class="pblock">
+      <h3>作る図</h3>
+      <div class="checks-col" id="plot-kinds"></div>
+    </div>
+
+    <div class="pblock">
+      <h3>粒子種</h3>
+      <div class="checks-col" id="plot-species"></div>
+      <h3>数値の書き出し</h3>
+      <label class="chk"><input type="checkbox" id="p-csv"> 図と同じ数値を CSV でも出す</label>
+    </div>
+
+    <div class="pblock">
+      <h3>地表の足跡</h3>
+      <div class="field">
+        <label for="p-fp">表示範囲（パーセンタイル） <span class="range">50〜100</span></label>
+        <input type="number" id="p-fp" min="50" max="100" step="1" value="97">
+        <small class="help">小さくすると中心を拡大。外れた粒子数は図に出ます</small>
+      </div>
+      <h3>横方向分布</h3>
+      <div class="field">
+        <label for="p-rmin">内側の打ち切り半径 <span class="unit">m</span></label>
+        <input type="number" id="p-rmin" min="0.01" step="any" value="1">
+      </div>
+      <div class="field">
+        <label for="p-bins">ビン数 <span class="range">3〜100</span></label>
+        <input type="number" id="p-bins" min="3" max="100" step="1" value="13">
+      </div>
+      <div class="field">
+        <label for="p-minc">ビンの最小粒子数</label>
+        <input type="number" id="p-minc" min="1" max="1000" step="1" value="3">
+      </div>
+    </div>
+
+    <div class="pblock">
+      <h3>軸</h3>
+      <div class="field">
+        <label for="p-longy">縦方向発達 N(X) の縦軸</label>
+        <select id="p-longy"><option value="log" selected>対数</option><option value="linear">線形</option></select>
+      </div>
+      <div class="field">
+        <label for="p-ldfy">横方向分布の縦軸</label>
+        <select id="p-ldfy"><option value="log" selected>対数</option><option value="linear">線形</option></select>
+      </div>
+      <div class="field">
+        <label for="p-ldfx">横方向分布の横軸</label>
+        <select id="p-ldfx"><option value="log" selected>対数</option><option value="linear">線形</option></select>
+      </div>
+      <div class="field">
+        <label for="p-longxlim">N(X) の X 範囲 <span class="muted">空欄で自動</span></label>
+        <div class="row">
+          <input type="number" id="p-longxlo" step="any" placeholder="下限">
+          <input type="number" id="p-longxhi" step="any" placeholder="上限">
+        </div>
+      </div>
+    </div>
+
+    <div class="pblock">
+      <h3>画像</h3>
+      <div class="field">
+        <label for="p-dpi">解像度 dpi <span class="range">50〜600</span></label>
+        <input type="number" id="p-dpi" min="50" max="600" step="10" value="140">
+      </div>
+      <div class="field">
+        <label>大きさ <span class="unit">inch</span></label>
+        <div class="row">
+          <input type="number" id="p-w" min="2" max="40" step="0.1" value="8.6" aria-label="幅">
+          <input type="number" id="p-h" min="2" max="40" step="0.1" value="5" aria-label="高さ">
+        </div>
+      </div>
+      <div class="field">
+        <label for="p-fmt">形式</label>
+        <select id="p-fmt"><option value="png" selected>PNG</option><option value="pdf">PDF</option><option value="svg">SVG</option></select>
+      </div>
+      <div class="field">
+        <label>マーカー（最小 / 最大 / 透過）</label>
+        <div class="row">
+          <input type="number" id="p-mmin" min="1" max="200" step="1" value="6" aria-label="最小">
+          <input type="number" id="p-mmax" min="1" max="400" step="1" value="24" aria-label="最大">
+          <input type="number" id="p-alpha" min="0.05" max="1" step="0.05" value="0.6" aria-label="透過">
+        </div>
+      </div>
+    </div>
+
+    <div class="pblock">
+      <h3>3D</h3>
+      <div class="field">
+        <label>視点（仰角 / 方位角）</label>
+        <div class="row">
+          <input type="number" id="p-elev" min="-90" max="90" step="1" value="16" aria-label="仰角">
+          <input type="number" id="p-azim" min="-360" max="360" step="1" value="-58" aria-label="方位角">
+        </div>
+      </div>
+      <div class="field">
+        <label for="p-zmax">高度の上限 <span class="unit">km</span> <span class="muted">空欄で自動</span></label>
+        <input type="number" id="p-zmax" min="1" max="120" step="1" placeholder="自動">
+      </div>
+      <div class="field">
+        <label for="p-trails">到達方向のトレイル本数 <span class="range">0〜5000</span></label>
+        <input type="number" id="p-trails" min="0" max="5000" step="10" value="250">
+        <small class="help">粒子種ごと。0 で描きません</small>
+      </div>
+      <button type="button" class="btn small" id="plot-reset">既定に戻す</button>
+    </div>
+  </div>
+</details>
+
+<!-- ================= 履歴 ================= -->
+<section class="card wide">
+  <div class="card-h">
+    <h2>実行履歴</h2>
+    <div class="row-tight">
+      <span class="muted" id="runs-meta"></span>
+      <button type="button" class="btn small" id="compare" disabled>選択したものを比較</button>
+    </div>
+  </div>
+  <div class="tw">
+    <table id="runs">
+      <thead>
+        <tr>
+          <th class="cb"><span class="sr">比較</span></th>
+          <th>名前</th><th>一次粒子</th><th>エネルギー</th><th>天頂角</th><th>種</th>
+          <th>状態</th><th>所要</th><th>地表の粒子</th><th>サイズ</th><th>操作</th>
+        </tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+  </div>
+  <p class="muted small" id="runs-empty" hidden>まだ実行がありません。</p>
+</section>
+
+<div id="compare-out"></div>
+
+<footer class="foot">
+  <span>CORSIKA 8 <code>icrc2025-beta2</code> · DOI 10.5281/zenodo.18195386 · 出力は <code>~/corsika8/runs/</code></span>
+</footer>
+
+<script src="assets/options.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>
