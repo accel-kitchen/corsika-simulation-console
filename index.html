@@ -22,12 +22,13 @@
     <span class="pill" id="pill-apptainer">apptainer</span>
     <span class="pill" id="pill-disk">ディスク</span>
   </div>
-  <a class="toplink" href="../manual.html" target="_blank" rel="noopener">マニュアル ↗</a>
+  <a class="toplink" id="manual-link" href="../manual.html" target="_blank" rel="noopener">マニュアル ↗</a>
 </header>
 
 <div class="banner warn" id="banner-offline" hidden>
   <b>サーバに接続できません。</b>
-  WSL のターミナルで <code>cd ~/corsika/console &amp;&amp; python3 server.py</code> を実行してから、このページを開き直してください。
+  WSL のターミナルで、このコンソールのフォルダに移動して <code>python3 server.py</code> を実行し、
+  <a href="http://localhost:8765">http://localhost:8765</a> を開いてください。
   それまでは右の「コマンド」をコピーしてターミナルに貼れば、同じ設定で手動実行できます。
 </div>
 
@@ -356,7 +357,7 @@
         <tr>
           <th class="cb"><span class="sr">比較</span></th>
           <th>名前</th><th>一次粒子</th><th>エネルギー</th><th>天頂角</th><th>種</th>
-          <th>状態</th><th>所要</th><th>地表の粒子</th><th>サイズ</th><th>操作</th>
+          <th>状態</th><th>所要</th><th title="出力に記録された粒子の数。間引き（--emthin）で代表させた分の重みは含みません">地表の粒子</th><th>サイズ</th><th>操作</th>
         </tr>
       </thead>
       <tbody></tbody>

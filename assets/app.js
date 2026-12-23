@@ -2,8 +2,11 @@
 (() => {
   "use strict";
 
-  // file:// で開いたときはローカルサーバを直接指す（server.py は CORS を許可している）
-  const API = location.protocol === "file:" ? "http://127.0.0.1:8765" : "";
+  // サーバは同じ画面からの呼び出ししか受け付けない。file:// で開いたときはコマンド生成器として動く
+  const API = "";
+  const IS_FILE = location.protocol === "file:";
+  const README_URL = "https://github.com/accel-kitchen/corsika-simulation-console#readme";
+  const LONG_RUN_SEC = 3600;   // これを超える見込みなら実行前に確認する
   const $ = (s, r = document) => r.querySelector(s);
   const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
   const OPT = Object.fromEntries(C8_OPTIONS.map(o => [o.key, o]));
@@ -23,13 +26,21 @@
     selected: null, logOffset: 0, logTimer: null, runsTimer: null,
     expanded: new Set(), lastLogStatus: null, presets: [],
     compare: new Set(), plotMsg: {}, notified: new Set(), grep: "",
+    autoName: "", drafts: {}, plotting: new Set(), logSeq: 0,
   };
 
   // ------------------------------------------------------------ helpers
   const esc = s => String(s ?? "").replace(/[&<>"']/g, c =>
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const pad = n => String(n).padStart(2, "0");
-  const nowName = () => { const d = new Date(); return `run_${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}`; };
+  const nowName = () => { const d = new Date(); return `run_${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`; };
+  const nameUsed = n => state.runs.some(r => r.name === n || r.name === `${n}_001`);
+  /** 自動の実行名を入れる。既にある名前とは重ならないようにする。 */
+  function setAutoName() {
+    const base = nowName(); let n = base;
+    for (let i = 2; nameUsed(n); i++) n = `${base}_${i}`;
+    state.autoName = n; $("#opt-name").value = n;
+  }
   const randSeed = () => { const a = new Uint32Array(1); crypto.getRandomValues(a); return a[0]; };
   const fmtE = g => g == null || !isFinite(g) ? "—"
     : g >= 1e9 ? `${+(g / 1e9).toPrecision(3)} EeV` : g >= 1e6 ? `${+(g / 1e6).toPrecision(3)} PeV`
@@ -46,6 +57,7 @@
   };
 
   async function api(path, opt = {}) {
+    if (IS_FILE) throw new Error("サーバ経由で開いていません");
     const r = await fetch(API + path, { cache: "no-store", ...opt });
     let j = {};
     try { j = await r.json(); } catch { /* 本文なし */ }
@@ -152,8 +164,12 @@
     $("#opt-azimuth").value = q.azimuth ?? 0;
     $("#opt-nevent").value = q.nevent ?? 1;
     if (q.seed != null) $("#opt-seed").value = q.seed;
-    if (q.verbosity) $("#opt-verbosity").value = q.verbosity;
-    const skip = ["pdg", "Z", "A", "energy", "energy_range", "eslope", "zenith", "azimuth", "nevent", "seed", "verbosity"];
+    // 手書きの欄も、書かれていなければ既定に戻す（前の設定を引きずらない）
+    $("#opt-verbosity").value = q.verbosity || "info";
+    $("#opt-compress").checked = !!q.compress;
+    $("#opt-disable_interaction_histograms").checked = !!q.disable_interaction_histograms;
+    const skip = ["pdg", "Z", "A", "energy", "energy_range", "eslope", "zenith", "azimuth", "nevent", "seed",
+      "verbosity", "compress", "disable_interaction_histograms"];
     for (const [k, v] of Object.entries(q)) {
       if (skip.includes(k)) continue;
       const el = $(`#opt-${k}`); if (!el) continue;
@@ -293,28 +309,43 @@
     return `cd ~/corsika8 && mkdir -p runs\nfor i in $(seq 1 ${c}); do\n  s=$(( ${s0} + (i-1)*${st} ))\n${base.split("\n").map(l => "  " + l).join("\n")}\n    -s "$s" -f "$(pwd)/runs/${name || "<名前>"}_$(printf '%03d' "$i")"\ndone`;
   }
 
-  function estimate(params, batch) {
-    const E = params.energy != null ? Number(params.energy) : (params.energy_range ? Number(params.energy_range[0]) : NaN);
-    const N = params.nevent || 1;
-    if (!isFinite(E) || E <= 0) return "";
+  /** 1 回の実行にかかる秒数の目安。計算できなければ NaN。 */
+  function estimateSeconds(params) {
+    const P = 1.1, cost = e => 14 * Math.pow(e / 1e3, P);
+    let s = NaN;
+    if (params.energy != null) s = cost(Number(params.energy));
+    else if (params.energy_range) {
+      // dN/dE ∝ E^g で選ばれるので、E^P の平均で見積もる
+      const [lo, hi] = params.energy_range.map(Number), g = Number(params.eslope ?? -1);
+      const integ = k => Math.abs(k + 1) < 1e-9 ? Math.log(hi / lo) : (Math.pow(hi, k + 1) - Math.pow(lo, k + 1)) / (k + 1);
+      s = 14 * Math.pow(1e3, -P) * integ(g + P) / integ(g);
+    }
+    if (!(s > 0) || !isFinite(s)) return NaN;
     const emcut = params.emcut != null ? Number(params.emcut) : 0.0005;
-    let s = 14 * Math.pow(E / 1e3, 1.1) * N;
     if (emcut > 0.0005) s *= Math.pow(0.0005 / emcut, 0.5);
-    let msg = `1 本あたり約 ${fmtDur(s)}`;
+    return s * (params.nevent || 1);
+  }
+
+  /** 全部終わるまでの見込み。{ sec, text } */
+  function estimate(params, batch) {
+    const one = estimateSeconds(params);
+    if (!isFinite(one)) return { sec: NaN, text: "" };
+    const N = params.nevent || 1;
+    let sec = one, text = N > 1 ? `シャワー ${N} 本の合計で約 ${fmtDur(one)}` : `約 ${fmtDur(one)}`;
     if (batch) {
       const c = Number($("#batch-count").value) || 1;
-      const conc = state.env?.max_concurrent || 1;
-      msg += ` × ${c} 本 ÷ 同時 ${conc} = 全体で約 ${fmtDur(s * c / conc)}`;
+      const conc = Math.min(state.env?.max_concurrent || 1, c);
+      sec = one * Math.ceil(c / conc);
+      text = `1 回あたり${text} × ${c} 回（同時 ${conc}）= 全体で約 ${fmtDur(sec)}`;
     }
-    if (params.energy_range) msg += "（範囲の下限で見積り。実際はもっとかかる）";
-    return msg + " — 1 TeV=14 秒、100 TeV=39 分の実測から外挿";
+    return { sec, text: `${text}${params.energy_range ? "（エネルギーの分布から見積り）" : ""} — 1 TeV=14 秒、100 TeV=39 分の実測から外挿した目安` };
   }
 
   function update() {
     syncModes();
     const { params, name, errors, batch } = collect();
     $("#cmd").textContent = cmdString(params, name, batch);
-    $("#estimate").textContent = estimate(params, batch);
+    $("#estimate").textContent = estimate(params, batch).text;
     const eb = $("#errors");
     eb.hidden = errors.length === 0;
     eb.innerHTML = errors.length ? `<ul>${errors.map(e => `<li>${esc(e)}</li>`).join("")}</ul>` : "";
@@ -352,6 +383,9 @@
       }
       $("#batch-conc").textContent = `${state.env.max_concurrent} 本まで同時`;
       renderFixed(state.env.fixed_conditions);
+      const man = $("#manual-link");
+      man.href = state.env.manual ? "/manual.html" : README_URL;
+      man.textContent = state.env.manual ? "マニュアル ↗" : "使い方 ↗";
       $("#banner-offline").hidden = true;
     } catch {
       state.online = false; state.env = null;
@@ -385,6 +419,50 @@
 
   const statusLabel = s => ({ running: "実行中", queued: "順番待ち", done: "完了", failed: "失敗", cancelled: "中止", unknown: "不明" }[s] || s);
 
+  /**
+   * 表の行を差分で更新する。変わっていない行には触らないので、
+   * 書きかけのメモ・フォーカス・表示中の図が定期更新で失われない。
+   */
+  function syncRows(tb, rows) {
+    const have = new Map(Array.from(tb.children).map(tr => [tr.dataset.key, tr]));
+    rows.forEach(({ key, html }, i) => {
+      let tr = have.get(key);
+      have.delete(key);
+      if (!tr || tr._html !== html) {
+        const t = document.createElement("template");
+        t.innerHTML = html;
+        const fresh = t.content.firstElementChild;
+        fresh.dataset.key = key; fresh._html = html;
+        restoreDraft(fresh);
+        if (tr) {
+          const a = tr.contains(document.activeElement) ? document.activeElement : null;
+          const sel = a?.matches("textarea, .taginput") ? [a.selectionStart, a.selectionEnd] : null;
+          const again = a && (a.matches("textarea") ? "textarea" : a.matches(".taginput") ? ".taginput"
+            : a.dataset.op ? `[data-op="${a.dataset.op}"]` : null);
+          tr.replaceWith(fresh);
+          const f = again && fresh.querySelector(again);
+          if (f) { f.focus({ preventScroll: true }); if (sel) f.setSelectionRange(...sel); }
+        }
+        tr = fresh;
+      }
+      if (tb.children[i] !== tr) tb.insertBefore(tr, tb.children[i] || null);
+    });
+    have.forEach(tr => tr.remove());
+  }
+
+  /** 保存前のメモを、作り直した行に戻す。 */
+  function restoreDraft(tr) {
+    const ta = tr.querySelector("textarea[data-note-for]"); if (!ta) return;
+    const d = state.drafts[ta.dataset.noteFor]; if (!d) return;
+    ta.value = d.notes; tr.querySelector(".taginput").value = d.tags;
+  }
+
+  function onNoteInput(e) {
+    const tr = e.target.closest("tr.expand"); if (!tr) return;
+    const ta = tr.querySelector("textarea[data-note-for]");
+    state.drafts[ta.dataset.noteFor] = { notes: ta.value, tags: tr.querySelector(".taginput").value };
+  }
+
   function renderRuns() {
     const tb = $("#runs tbody"), runs = state.runs;
     $("#runs-empty").hidden = runs.length > 0;
@@ -394,7 +472,7 @@
     $("#compare").disabled = state.compare.size < 2;
     $("#compare").textContent = state.compare.size >= 2 ? `選択した ${state.compare.size} 件を比較` : "選択したものを比較";
 
-    tb.innerHTML = runs.map(r => {
+    syncRows(tb, runs.flatMap(r => {
       const a = parseArgs(r.args);
       const E = a.E != null ? fmtE(a.E) : (a.Erange ? `${fmtE(a.Erange[0])}〜${fmtE(a.Erange[1])}` : "—");
       let rt = r.runtime ? fmtDur(parseRuntime(r.runtime))
@@ -403,13 +481,14 @@
         const pct = Math.round(100 * r.progress.current / Math.max(r.progress.total, 1));
         rt = `<div class="prog"><span class="bar"><i style="width:${pct}%"></i></span>${r.progress.current}/${r.progress.total}</div>`;
       }
-      const pc = r.particles ? `${r.particles.total.toLocaleString()} <span class="muted small">(em ${r.particles.em.toLocaleString()} / μ ${r.particles.muon.toLocaleString()})</span>` : "—";
+      const nsh = r.particles?.showers > 1 ? `<div class="muted small">シャワー ${r.particles.showers} 本の合計</div>` : "";
+      const pc = r.particles ? `${r.particles.total.toLocaleString()} <span class="muted small">(em ${r.particles.em.toLocaleString()} / μ ${r.particles.muon.toLocaleString()})</span>${nsh}` : "—";
       const canPlot = r.status === "done" || (!r.console && r.status !== "running");
       const canDel = r.console && !["running", "queued"].includes(r.status);
       const n = esc(r.name);
       const ops = [
         r.console ? `<button type="button" class="btn small" data-op="log" data-name="${n}">ログ</button>` : "",
-        `<button type="button" class="btn small" data-op="plot" data-name="${n}" ${canPlot ? "" : "disabled"}>${r.plots.length ? "再生成" : "プロット"}</button>`,
+        `<button type="button" class="btn small" data-op="plot" data-name="${n}" ${canPlot && !state.plotting.has(r.name) ? "" : "disabled"}>${state.plotting.has(r.name) ? "生成中…" : r.plots.length ? "再生成" : "プロット"}</button>`,
         r.plots.length ? `<button type="button" class="btn small ok" data-op="show" data-name="${n}">${state.expanded.has(r.name) ? "閉じる" : "表示"}</button>` : "",
         r.params ? `<button type="button" class="btn small" data-op="rerun" data-name="${n}" title="この設定をフォームに読み込む">再実行</button>` : "",
         canPlot ? `<a class="btn small" href="${API}/api/runs/${encodeURIComponent(r.name)}/download" download>DL</a>` : "",
@@ -419,21 +498,23 @@
       ].join("");
       const notes = r.notes || r.tags?.length
         ? `<div class="notes-cell">${esc(r.notes || "")}${r.tags?.length ? `<div class="tags">${r.tags.map(t => `<span class="tag">${esc(t)}</span>`).join("")}</div>` : ""}</div>` : "";
-      let row = `<tr class="${state.selected === r.name ? "sel" : ""}" data-name="${n}">
+      const why = r.status === "failed" && r.error ? `<div class="fail-why">${esc(r.error)}</div>` : "";
+      const row = `<tr class="${state.selected === r.name ? "sel" : ""}" data-name="${n}">
         <td class="cb"><input type="checkbox" data-op="cmp" data-name="${n}" ${state.compare.has(r.name) ? "checked" : ""} ${canPlot ? "" : "disabled"}></td>
-        <td><span class="mono">${n}</span>${r.console ? "" : ' <span class="muted small">手動</span>'}${notes}</td>
+        <td><span class="mono">${n}</span>${r.console ? "" : ' <span class="muted small">手動</span>'}${why}${notes}</td>
         <td>${esc(a.primary)}</td><td>${E}</td><td>${a.zenith}°</td>
         <td class="mono">${r.seed ?? "—"}</td>
         <td><span class="st ${esc(r.status)}">${statusLabel(r.status)}</span></td>
         <td>${rt}</td><td>${pc}</td><td class="mono small">${fmtBytes(r.size_bytes)}</td>
         <td><div class="ops">${ops}</div></td></tr>`;
+      const out = [{ key: `r:${r.name}`, html: row }];
       if (state.expanded.has(r.name)) {
         const figs = r.plots.filter(f => /\.(png|svg)$/.test(f)).map(f =>
-          `<figure><img src="${API}/api/runs/${encodeURIComponent(r.name)}/plots/${f}?t=${Date.now()}" alt="${f}" loading="lazy"><figcaption>${f}</figcaption></figure>`).join("");
+          `<figure><img src="${API}/api/runs/${encodeURIComponent(r.name)}/plots/${f}?t=${r.plots_version}" alt="${f}"><figcaption>${f}</figcaption></figure>`).join("");
         const others = r.plots.filter(f => !/\.(png|svg)$/.test(f));
         const msg = state.plotMsg[r.name] ? `<p class="plot-msg">${esc(state.plotMsg[r.name])}</p>` : "";
         const fc = r.fixed_conditions || {};
-        row += `<tr class="expand"><td colspan="11">
+        out.push({ key: `x:${r.name}`, html: `<tr class="expand"><td colspan="11">
           ${msg}
           <div class="notes-edit">
             <textarea data-note-for="${n}" placeholder="この実行のメモ（何のために回したか）">${esc(r.notes || "")}</textarea>
@@ -444,10 +525,10 @@
           ${others.length ? `<p class="muted small">ほか: ${others.map(f => `<a href="${API}/api/runs/${encodeURIComponent(r.name)}/plots/${f}" download>${esc(f)}</a>`).join(" · ")}</p>` : ""}
           <p class="muted small" style="margin:10px 0 0">${esc(r.args || "")}</p>
           <p class="fixed-inline">固定条件: ${esc(fc.atmosphere || "")} / B = ${esc(fc.magnetic_field || "")}</p>
-        </td></tr>`;
+        </td></tr>` });
       }
-      return row;
-    }).join("");
+      return out;
+    }));
   }
 
   function maybeNotify() {
@@ -471,6 +552,8 @@
       state.runs = j.runs || [];
       state.running = new Set(j.running || []);
       state.queued = new Set(j.queued || []);
+      // 自動の名前が他の実行とぶつかったら付け直す（手で入れた名前には触らない）
+      if ($("#opt-name").value === state.autoName && nameUsed(state.autoName)) setAutoName();
       renderRuns(); syncCancelButton(); maybeNotify(); update();
     } catch { /* 次の周期で */ }
   }
@@ -483,29 +566,36 @@
     state.selected = name; state.logOffset = 0; state.lastLogStatus = null;
     $("#log").textContent = ""; $("#log-name").textContent = name;
     $("#log-dl").href = `${API}/api/runs/${encodeURIComponent(name)}/log/download`;
-    renderRuns(); syncCancelButton(); pollLog(true);
+    renderRuns(); syncCancelButton(); pollLog();
   }
 
-  async function pollLog(force) {
+  async function pollLog() {
     clearTimeout(state.logTimer);
     if (!state.selected || !state.online) return;
+    const seq = ++state.logSeq, name = state.selected;
+    const box = $("#log");
     try {
       const g = state.grep ? `&grep=${encodeURIComponent(state.grep)}` : "";
-      const j = await api(`/api/runs/${encodeURIComponent(state.selected)}/log?offset=${state.grep ? 0 : state.logOffset}${g}`);
-      const box = $("#log");
+      const j = await api(`/api/runs/${encodeURIComponent(name)}/log?offset=${state.grep ? 0 : state.logOffset}${g}`);
+      if (seq !== state.logSeq) return;   // 待っている間に別のログへ切り替わった
       if (j.filtered) {
         box.textContent = j.data || "（一致する行がありません）";
         state.logOffset = j.offset;
       } else if (j.data) {
+        if (state.logOffset === 0) box.textContent = "";
         box.textContent += j.data; state.logOffset = j.offset;
         if ($("#autoscroll").checked) box.scrollTop = box.scrollHeight;
+      } else if (state.logOffset === 0) {
+        box.textContent = j.status === "queued" ? "（順番待ちです。始まるとここに出ます）" : "（まだ出力がありません）";
       }
-      const wasRunning = state.lastLogStatus === "running";
+      const active = s => s === "running" || s === "queued";
+      const wasActive = active(state.lastLogStatus);
+      const more = !j.filtered && j.offset < j.size;   // 長いログは分割で届く
       state.lastLogStatus = j.status;
-      if (j.status === "running") state.logTimer = setTimeout(() => pollLog(), 1000);
-      else if (wasRunning) refreshRuns();
+      if (active(j.status) || more) state.logTimer = setTimeout(pollLog, more ? 0 : 1000);
+      else if (wasActive) refreshRuns();
     } catch (e) {
-      $("#log").textContent += `\n[console] ログ取得に失敗: ${e.message}\n`;
+      if (seq === state.logSeq) box.textContent += `\n[console] ログ取得に失敗: ${e.message}\n`;
     }
   }
 
@@ -513,6 +603,11 @@
   async function startRun() {
     const { params, name, errors, batch } = update();
     if (errors.length) return;
+    const est = estimate(params, batch);
+    if (est.sec > LONG_RUN_SEC && !confirm(
+      `終わるまで約 ${fmtDur(est.sec)} かかる見込みです。\n`
+      + (est.sec > 86400 ? "1 日を超えます。エネルギーや本数の入れ間違いではありませんか？\n" : "")
+      + "\nこのまま実行しますか？")) return;
     const btn = $("#run"); btn.disabled = true;
     const msg = $("#run-msg"); msg.className = "msg"; msg.textContent = "起動中…";
     state.notifyWatch = state.notifyWatch || new Set();
@@ -536,7 +631,7 @@
         selectJob(name);
       }
       await refreshRuns();
-      $("#opt-name").value = nowName();
+      setAutoName();
       $("#opt-seed").value = randSeed();
       update();
     } catch (e) {
@@ -546,7 +641,7 @@
 
   async function cancelRun(name = state.selected) {
     if (!name || !confirm(`「${name}」を中止しますか？`)) return;
-    try { await postJSON(`/api/runs/${encodeURIComponent(name)}/cancel`); await refreshRuns(); pollLog(true); }
+    try { await postJSON(`/api/runs/${encodeURIComponent(name)}/cancel`); await refreshRuns(); pollLog(); }
     catch (e) { alert(e.message); }
   }
 
@@ -562,13 +657,14 @@
     } catch (e) { alert(e.message); }
   }
 
-  async function makePlots(name, btn) {
-    if (btn) { btn.disabled = true; btn.textContent = "生成中…"; }
+  async function makePlots(name) {
+    state.plotting.add(name); renderRuns();
     try {
       const j = await postJSON(`/api/runs/${encodeURIComponent(name)}/plot`, { options: plotOptions() });
       state.plotMsg[name] = j.ok ? "" : `失敗:\n${j.stderr || j.stdout || "(出力なし)"}`;
       state.expanded.add(name);
     } catch (e) { state.plotMsg[name] = `失敗: ${e.message}`; state.expanded.add(name); }
+    state.plotting.delete(name); renderRuns();
     await refreshRuns();
   }
 
@@ -577,16 +673,20 @@
     if (names.length < 2) return;
     const out = $("#compare-out");
     out.innerHTML = `<section class="card wide"><div class="card-h"><h2>比較</h2><span class="muted">生成中…</span></div></section>`;
-    const tag = "cmp_" + names.map(n => n.slice(0, 10)).join("-").replace(/[^A-Za-z0-9_.-]/g, "_").slice(0, 60);
+    let h = 5381; for (const ch of names.join("|")) h = (h * 33 + ch.charCodeAt(0)) >>> 0;
+    const tag = "cmp_" + names.join("-").replace(/[^A-Za-z0-9_.-]/g, "_").slice(0, 50) + "_" + h.toString(16);
     try {
       const j = await postJSON("/api/plots", { names, outdir: tag, options: plotOptions() });
       const figs = j.files.filter(f => /\.(png|svg)$/.test(f)).map(f =>
         `<figure><img src="${API}/api/runs/${encodeURIComponent(tag)}/plots/${f}?compare=1&t=${Date.now()}" alt="${f}"><figcaption>${f}</figcaption></figure>`).join("");
+      const csv = j.files.filter(f => /\.(csv|pdf)$/.test(f)).map(f =>
+        `<a href="${API}/api/runs/${encodeURIComponent(tag)}/plots/${f}?compare=1" download>${esc(f)}</a>`).join(" · ");
       out.innerHTML = `<section class="card wide">
         <div class="card-h"><h2>比較 — ${names.map(esc).join(" vs ")}</h2>
         <button type="button" class="btn small" id="cmp-close">閉じる</button></div>
         ${j.ok ? "" : `<p class="plot-msg">${esc(j.stderr || j.stdout)}</p>`}
-        <div class="plots">${figs || '<span class="muted">画像がありません</span>'}</div></section>`;
+        <div class="plots">${figs || '<span class="muted">画像がありません</span>'}</div>
+        ${csv ? `<p class="muted small">ほか: ${csv}</p>` : ""}</section>`;
       $("#cmp-close").addEventListener("click", () => { out.innerHTML = ""; });
       out.scrollIntoView({ behavior: "smooth", block: "start" });
     } catch (e) {
@@ -599,7 +699,7 @@
     const ti = document.querySelector(`input[data-tag-for="${CSS.escape(name)}"]`);
     if (!ta) return;
     const tags = (ti?.value || "").split(",").map(s => s.trim()).filter(Boolean);
-    try { await postJSON(`/api/runs/${encodeURIComponent(name)}/notes`, { notes: ta.value, tags }); await refreshRuns(); }
+    try { await postJSON(`/api/runs/${encodeURIComponent(name)}/notes`, { notes: ta.value, tags }); delete state.drafts[name]; await refreshRuns(); }
     catch (e) { alert(e.message); }
   }
 
@@ -608,7 +708,7 @@
     if (!r?.params) return alert("この実行には設定が記録されていません");
     applyPreset({ params: r.params });
     $("#opt-seed").value = randSeed();       // 種は振り直す
-    $("#opt-name").value = nowName();
+    setAutoName();
     update();
     $("#form").scrollIntoView({ behavior: "smooth", block: "start" });
     $("#run-msg").className = "msg"; $("#run-msg").textContent = `${name} の設定を読み込みました（種は振り直し）`;
@@ -623,7 +723,7 @@
     const b = e.target.closest("button[data-op]"); if (!b) return;
     const name = b.dataset.name;
     ({
-      log: () => selectJob(name), plot: () => makePlots(name, b),
+      log: () => selectJob(name), plot: () => makePlots(name),
       show: () => { state.expanded.has(name) ? state.expanded.delete(name) : state.expanded.add(name); renderRuns(); },
       cancel: () => cancelRun(name), del: () => deleteRun(name), rerun: () => rerun(name),
       savenote: () => saveNote(name),
@@ -641,7 +741,7 @@
   // ------------------------------------------------------------ init
   async function init() {
     buildPdgSelect(); buildGroups(); buildPlotPanel();
-    $("#opt-name").value = nowName();
+    setAutoName();
     $("#opt-seed").value = randSeed();
     $("#reseed").addEventListener("click", () => { $("#opt-seed").value = randSeed(); update(); });
     $("#form").addEventListener("input", update);
@@ -653,6 +753,7 @@
     $("#cancel").addEventListener("click", () => cancelRun());
     $("#copy").addEventListener("click", copyCmd);
     $("#runs").addEventListener("click", onRunsClick);
+    $("#runs").addEventListener("input", onNoteInput);
     $("#compare").addEventListener("click", comparePlots);
     $("#plot-reset").addEventListener("click", resetPlotOptions);
     $("#preset-save").addEventListener("click", savePreset);
@@ -663,10 +764,10 @@
     let grepTimer;
     $("#log-grep").addEventListener("input", e => {
       clearTimeout(grepTimer);
-      grepTimer = setTimeout(() => { state.grep = e.target.value.trim(); state.logOffset = 0; pollLog(true); }, 350);
+      grepTimer = setTimeout(() => { state.grep = e.target.value.trim(); state.logOffset = 0; pollLog(); }, 350);
     });
     $("#log-clear").addEventListener("click", () => {
-      $("#log-grep").value = ""; state.grep = ""; state.logOffset = 0; $("#log").textContent = ""; pollLog(true);
+      $("#log-grep").value = ""; state.grep = ""; state.logOffset = 0; $("#log").textContent = ""; pollLog();
     });
     document.addEventListener("visibilitychange", () => { if (!document.hidden) document.title = "CORSIKA 8 Console"; });
 

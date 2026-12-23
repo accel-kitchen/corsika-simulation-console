@@ -188,6 +188,9 @@ class Run:
                 df = self.lib.get(name).astype("pandas")
             except Exception as e:
                 print(f"  [warn] {self.label}: {name} を読めません ({e})", file=sys.stderr)
+        if df is not None and "weight" in df.columns:
+            # --multithin は間引いた粒子も重み 0 で残す。数には入らないので落とす
+            df = df[df["weight"] > 0]
         self._cache[name] = df
         return df
 
@@ -195,8 +198,21 @@ class Run:
     def length_unit(self):
         return self.units.get("length", "m")
 
+    @property
+    def n_showers(self):
+        """この出力に入っているシャワーの本数。1 本あたりに直すときの分母。"""
+        try:
+            n = int(self.summary.get("showers") or 0)
+        except (TypeError, ValueError):
+            n = 0
+        if n < 1:
+            prof = self.get("profile")
+            n = int(prof["shower"].nunique()) if prof is not None and "shower" in prof else 1
+        return max(n, 1)
+
     def title(self):
-        return self.meta.get("desc", self.label)
+        s = self.meta.get("desc", self.label)
+        return f"{s}, {self.n_showers} showers" if self.n_showers > 1 else s
 
 
 def parse_args_string(args):
@@ -383,6 +399,19 @@ def species_split(df, wanted):
     return out
 
 
+def weights_of(df):
+    """間引き（thinning）の重み。1 行が何個ぶんの粒子を代表しているか。"""
+    if "weight" in df.columns:
+        return df["weight"].to_numpy(dtype=float)
+    return np.ones(len(df))
+
+
+def count_text(df):
+    """凡例に出す粒子数。間引いていれば、重みを足した推定値に ≈ を付ける。"""
+    w = weights_of(df)
+    return f"{len(df)}" if np.all(w == 1.0) else f"≈{w.sum():.0f}"
+
+
 def run_colors(runs):
     """重ね描きのとき run ごとに色を割り当てる（折れ線なので隣接ペア基準で 8 まで）。"""
     return {r.label: SLOTS[i % len(SLOTS)] for i, r in enumerate(runs)}
@@ -415,6 +444,26 @@ def _profile_series(run, key, source="profile"):
     if not have:
         return x, None
     return x, df[have].sum(axis=1).to_numpy()
+
+
+def charged_profile(run):
+    """
+    荷電粒子数 N_ch(X)。Xmax は慣例どおりこれの最大で決める
+    （光子の数は電磁カットの値に強く左右されるので使わない）。
+    """
+    df = run.get("profile")
+    if df is None:
+        return None, None
+    df = df.groupby("X", as_index=False).mean(numeric_only=True)
+    if "charged" in df.columns:
+        y = df["charged"]
+    else:
+        have = [c for c in ("electron", "positron", "muplus", "muminus", "hadron")
+                if c in df.columns]
+        if not have:
+            return df["X"].to_numpy(), None
+        y = df[have].sum(axis=1)
+    return df["X"].to_numpy(), np.nan_to_num(y.to_numpy())
 
 
 def plot_longitudinal(runs, opt, outdir, source="profile"):
@@ -475,13 +524,13 @@ def plot_longitudinal(runs, opt, outdir, source="profile"):
         if len(entries) > 1:
             ax.legend(loc="upper right", ncol=2, fontsize=9, labelcolor=INK_2)
         title_block(ax, title, subtitle_for(runs))
-        # Xmax（最初の run の光子成分）
-        if source == "profile" and "photon" in species:
-            x, y = _profile_series(runs[0], "photon")
+        # Xmax。比較のときは 1 本だけ線を引くと誤解するので出さない
+        if source == "profile" and not multi:
+            x, y = charged_profile(runs[0])
             if y is not None and np.nanmax(y) > 0:
                 xmax = x[int(np.nanargmax(y))]
                 ax.axvline(xmax, color=INK_3, lw=0.8, ls=(0, (4, 3)), zorder=0)
-                ax.annotate(f"$X_\\mathrm{{max}}\\approx{xmax:.0f}$ g/cm$^2$",
+                ax.annotate(f"$X_\\mathrm{{max}}\\approx{xmax:.0f}$ g/cm$^2$ (charged)",
                             xy=(xmax, 0.985), xycoords=ax.get_xaxis_transform(),
                             xytext=(6, 0), textcoords="offset points",
                             color=INK_2, fontsize=9, va="top")
@@ -528,10 +577,10 @@ def plot_footprint(runs, opt, outdir):
                 (np.log10(np.clip(e, 1e-6, None)) + 6.0) / 8.0
             ax.scatter(g["x"], g["y"], s=np.clip(s, opt.marker_min, opt.marker_max),
                        c=SPECIES[key]["color"], alpha=opt.alpha, linewidths=0.35,
-                       edgecolors=SURFACE, label=f"{SPECIES[key]['label']}  ({len(g)})",
+                       edgecolors=SURFACE, label=f"{SPECIES[key]['label']}  ({count_text(g)})",
                        zorder=3)
-            rows += [dict(run=r.label, species=key, x=a, y=b, kinetic_energy=c)
-                     for a, b, c in zip(g["x"], g["y"], e)]
+            rows += [dict(run=r.label, species=key, x=a, y=b, kinetic_energy=c, weight=d)
+                     for a, b, c, d in zip(g["x"], g["y"], e, weights_of(g))]
         halo = [pe.withStroke(linewidth=3.0, foreground=SURFACE)]
         ax.plot(0, 0, marker="+", ms=14, mew=1.8, color=INK, zorder=5, path_effects=halo)
         ax.set_xlim(-lim, lim)
@@ -597,8 +646,10 @@ def plot_ldf(runs, opt, outdir):
             if len(g) == 0:
                 continue
             rad = np.hypot(g["x"].to_numpy(), g["y"].to_numpy())
+            # 打ち切りは実際に記録された行数で、密度は重みを足してシャワー 1 本あたりで出す
             cnt, _ = np.histogram(rad, bins=edges)
-            dens = np.where(cnt >= opt.ldf_min_count, cnt / area, np.nan)
+            wsum, _ = np.histogram(rad, bins=edges, weights=weights_of(g))
+            dens = np.where(cnt >= opt.ldf_min_count, wsum / area / r.n_showers, np.nan)
             color = rc[r.label] if multi else SPECIES[key]["color"]
             label = (f"{r.label} · {SPECIES[key]['label']}" if multi and len(opt.species) > 1
                      else (r.label if multi else SPECIES[key]["label"]))
@@ -606,11 +657,12 @@ def plot_ldf(runs, opt, outdir):
             ax.plot(centre, dens, color=color, lw=2.0, marker="o", ms=5,
                     mec=SURFACE, mew=0.8, label=label, ls=ls)
             entries.append((centre, dens, label, color))
-            rows += [dict(run=r.label, species=key, r=a, density=b, count=int(c))
-                     for a, b, c in zip(centre, dens, cnt)]
+            rows += [dict(run=r.label, species=key, r=a, density=b, count=int(c),
+                          weighted_count=d, showers=r.n_showers)
+                     for a, b, c, d in zip(centre, dens, cnt, wsum)]
     L = runs[0].length_unit
     ax.set_xlabel(f"Distance from shower core  ({L})")
-    ax.set_ylabel(f"Particle density  (1/{L}$^2$)")
+    ax.set_ylabel(f"Particle density per shower  (1/{L}$^2$)")
     set_scales(ax, opt, "ldf")
     ax.grid(True, which="major", color=INK_3, alpha=0.18, lw=0.7)
     ax.grid(True, which="minor", color=INK_3, alpha=0.08, lw=0.5)
@@ -685,7 +737,7 @@ def plot_interactions(runs, opt, outdir):
             continue
         pdg = df["pdg"].to_numpy()
         groups = species_split(df, SPECIES_ORDER)
-        counts = {k: len(v) for k, v in groups.items()}
+        counts = {k: len(v) / r.n_showers for k, v in groups.items()}
         labels_all.append((r.label, counts))
         p = np.sqrt(df["px"].to_numpy() ** 2 + df["py"].to_numpy() ** 2
                     + df["pz"].to_numpy() ** 2)
@@ -693,7 +745,8 @@ def plot_interactions(runs, opt, outdir):
         pp = p[p > 0]
         if len(pp):
             bins = np.logspace(np.log10(pp.min()), np.log10(pp.max() * 1.05), 18)
-            axes[1].hist(pp, bins=bins, histtype="step", lw=2.0, color=color,
+            axes[1].hist(pp, bins=bins, weights=np.full(len(pp), 1.0 / r.n_showers),
+                         histtype="step", lw=2.0, color=color,
                          label=r.label)
         rows += [dict(run=r.label, pdg=int(a), px=b, py=c, pz=d)
                  for a, b, c, d in zip(pdg, df["px"], df["py"], df["pz"])]
@@ -709,7 +762,7 @@ def plot_interactions(runs, opt, outdir):
                label=lab if multi else None, edgecolor=SURFACE, linewidth=1.5)
     ax.set_xticks(np.arange(len(keys)))
     ax.set_xticklabels([SPECIES[k]["label"] for k in keys], fontsize=9)
-    ax.set_ylabel("Secondaries from first interactions")
+    ax.set_ylabel("Secondaries per shower")
     ax.grid(True, axis="y", color=INK_3, alpha=0.18, lw=0.7)
     ax.set_title("By particle type", fontsize=11, color=INK_2, loc="left")
     if multi:
@@ -720,7 +773,7 @@ def plot_interactions(runs, opt, outdir):
     ax.set_xscale("log")
     ax.set_yscale(opt.inter_yscale)
     ax.set_xlabel("Momentum  |p|  (GeV/c)")
-    ax.set_ylabel("Secondaries")
+    ax.set_ylabel("Secondaries per shower")
     ax.grid(True, which="major", color=INK_3, alpha=0.18, lw=0.7)
     ax.set_title("Momentum distribution", fontsize=11, color=INK_2, loc="left")
     if multi:
@@ -779,9 +832,12 @@ def plot_shower3d(runs, opt, outdir, full=False):
         if y is None:
             continue
         rows += [dict(species=key, X=a, N=b, height_m=c) for a, b, c in zip(X, y, h)]
-    _, n_tot = _profile_series(r, "photon")
+    # 軸の太さと Xmax は荷電粒子数で決める（縦方向発達の図と同じ基準）
+    _, n_tot = charged_profile(r)
     if n_tot is None or np.nanmax(n_tot) <= 0:
-        n_tot = np.nan_to_num(prof.get("charged", X * 0).to_numpy())
+        _, n_tot = _profile_series(r, "photon")
+    if n_tot is None:
+        return None
     nmax = float(np.nanmax(n_tot)) or 1.0
 
     # --- 表示する高度の範囲。シャワーが生きている区間だけに絞らないと針になる ---
@@ -868,7 +924,7 @@ def plot_shower3d(runs, opt, outdir, full=False):
                        np.full(int(keep.sum()), obs / 1000.0),
                        s=opt.marker_min * 0.8, c=SPECIES[key]["color"],
                        alpha=min(opt.alpha, 0.5), linewidths=0,
-                       label=f"{SPECIES[key]['label']}  ({len(g)})",
+                       label=f"{SPECIES[key]['label']}  ({count_text(g)})",
                        depthshade=False, zorder=5)
 
     # --- 目印 ---
@@ -884,7 +940,11 @@ def plot_shower3d(runs, opt, outdir, full=False):
     imax = int(np.nanargmax(n_tot))
     if full:
         # 全体図では「どこで入ってきて、どこで反応し、どこで最大になったか」を示す
-        first = np.where(n_tot > 0)[0]
+        # 一次粒子自身も 1 個と数えられるので、合計が 1 を超えた所を最初の反応とみなす
+        n_all = np.nan_to_num(n_tot)
+        if "charged" in prof.columns and "photon" in prof.columns:
+            n_all = n_all + np.nan_to_num(prof["photon"].to_numpy())
+        first = np.where(n_all > 1.0)[0]
         i0 = int(first[0]) if len(first) else 0
         ax.scatter([ax_x[0] / 1000.0], [ax_y[0] / 1000.0], [ztop / 1000.0],
                    s=60, color=INK, marker="v", zorder=6, depthshade=False)
@@ -917,7 +977,7 @@ def plot_shower3d(runs, opt, outdir, full=False):
         pane.pane.set_alpha(0.35)
     ax.legend(loc="upper left", fontsize=9, labelcolor=INK_2, markerscale=2.4,
               bbox_to_anchor=(-0.02, 0.98))
-    extra = "axis width ∝ N(X)"
+    extra = "axis width ∝ charged N(X)"
     if full:
         # 縦横で縮尺が違う。何倍違うのかを書いておかないと形を誤解する
         # 縦と横で 1 単位あたりの km が違う。どちらがどれだけ誇張されているかを書く。
@@ -933,7 +993,7 @@ def plot_shower3d(runs, opt, outdir, full=False):
             scale = (f"Vertical scale exaggerated ×{1 / ratio:.0f} relative to horizontal. ")
         else:
             scale = "Horizontal and vertical scales are within ×1.5 of each other. "
-        extra += f";  all {int(len(df)) if df is not None else 0} ground particles shown"
+        extra += f";  all {int(len(df)) if df is not None else 0} recorded ground particles shown"
         note = (scale + "Not particle tracks; altitudes from the US-Std atmosphere "
                 "used by the simulation.")
         title = "Whole shower, injection to ground (3D)"

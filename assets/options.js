@@ -33,7 +33,7 @@ window.C8_OPTIONS = [
   // ---- 出力・実行制御（index.html に手書き）----
   { key: "nevent",       flag: "-N",             type: "int",    ui: "manual", min: 1, default: 1,
     label: "シャワー本数" },
-  { key: "seed",         flag: "-s",             type: "int",    ui: "manual", min: 0, default: 0,
+  { key: "seed",         flag: "-s",             type: "int",    ui: "manual", min: 0, max: Number.MAX_SAFE_INTEGER, default: 0,
     label: "乱数種", help: "0 は「毎回ランダム」の意味。再現性のため必ず明示する" },
   { key: "verbosity",    flag: "-v",             type: "choice", ui: "manual", default: "info",
     choices: ["warn", "info", "debug", "trace"], label: "ログの詳細度" },

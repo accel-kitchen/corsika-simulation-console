@@ -10,6 +10,8 @@ Python 3 の標準ライブラリだけで動く（venv も pip も不要）。
 ブラウザから localhost でそのまま届く。
 """
 
+import fcntl
+import ipaddress
 import json
 import os
 import re
@@ -39,6 +41,8 @@ STATE = RUNS / ".console"              # プリセットなどコンソール側
 EXTRA_RUN_ROOTS = [C8]                 # 手で回した test_shower / viz_shower も拾う
 VENV_PY = HOME / "venv" / "corsika8" / "bin" / "python"
 CONSOLE_DIR = Path(__file__).resolve().parent
+# マニュアルはリポジトリに含めていない。隣（../manual.html）に置いてあれば配信する
+DOC_FILES = ("manual.html", "plan.html")
 # 作図スクリプトはこのリポジトリに同梱。従来の ~/corsika8/plot_shower.py も見る
 PLOT_SCRIPT = (CONSOLE_DIR / "plot_shower.py" if (CONSOLE_DIR / "plot_shower.py").exists()
                else C8 / "plot_shower.py")
@@ -52,6 +56,7 @@ PLOT_STEMS = ["shower_longitudinal", "shower_footprint", "shower_ldf",
               "shower_energyloss", "shower_production", "shower_interactions",
               "shower_3d", "shower_3d_full"]
 PLOT_EXTS = ["png", "pdf", "svg"]
+OUTPUT_EXTS = PLOT_EXTS + ["csv"]      # 一覧・配信の対象（csv は図と同じ数値の書き出し）
 
 # 配布 .sif ではソースに固定されていて変えられない条件（plan.html の D-1 / D-2）。
 # 結果の解釈に直結するので、実行のたびに記録して画面にも出す。
@@ -85,7 +90,7 @@ ALLOWED = {
     "injection_height":     dict(flag="--injection-height", type="float", min=-1000, max=1e6),
     "neutrino_interaction_type": dict(flag="--neutrino-interaction-type", type="choice",
                                       choices=["neutral", "NC", "charged", "CC", "both"]),
-    "seed":         dict(flag="-s", type="int", min=0),
+    "seed":         dict(flag="-s", type="int", min=0, max=2**53 - 1),
     "force_interaction": dict(flag="--force-interaction", type="flag"),
     "force_decay":  dict(flag="--force-decay", type="flag"),
     "disable_interaction_histograms": dict(flag="--disable-interaction-histograms", type="flag"),
@@ -139,7 +144,7 @@ PLOT_ALLOWED = {
 }
 
 LOCK = threading.Lock()
-RUNNING = {}          # name -> Popen
+RUNNING = {}          # name -> Popen（再起動前から動いていたものは AdoptedProcess）
 QUEUE = []            # 順番待ち: [{"name":..., "params":...}]
 MAX_CONCURRENT = int(os.environ.get("C8_MAX_CONCURRENT", "2"))
 _APPTAINER_VERSION = None
@@ -173,6 +178,50 @@ def pid_alive(pid):
         return True
     except (OSError, ValueError, TypeError):
         return False
+
+
+def proc_start_id(pid):
+    """
+    プロセスの身元（起動 ID + 開始時刻）。PID は使い回されるので、記録した PID が
+    今も同じプロセスかどうかはこれで見分ける。読めなければ None。
+    """
+    try:
+        stat = Path(f"/proc/{int(pid)}/stat").read_text()
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        fields = stat.rpartition(")")[2].split()   # comm に空白や括弧があっても崩れない
+        if fields[0] == "Z":
+            return None
+        return f"{boot}:{fields[19]}"
+    except (OSError, ValueError, TypeError, IndexError):
+        return None
+
+
+def job_alive(job):
+    """job.json に残っているプロセスが、今も本当に動いているか。"""
+    pid = (job or {}).get("pid")
+    if not pid_alive(pid):
+        return False
+    want = job.get("pid_start")
+    if want:
+        return proc_start_id(pid) == want
+    # 身元を記録していなかった頃の job。start_new_session で起動しているので先頭のはず
+    try:
+        return os.getsid(int(pid)) == int(pid)
+    except OSError:
+        return False
+
+
+class AdoptedProcess:
+    """サーバ再起動の前から動いているジョブ。子プロセスではないので終了は見張って知る。"""
+
+    def __init__(self, job):
+        self.pid = int(job["pid"])
+        self._job = job
+
+    def wait(self):
+        while job_alive(self._job):
+            time.sleep(1)
+        return None   # 終了コードは分からない
 
 
 def apptainer_version():
@@ -441,6 +490,7 @@ def _launch(name, params):
         raise BadRequest(f"起動に失敗しました: {e}")
     job = read_json(jd / "job.json", {}) or {}
     job.update({"name": name, "cmd": cmd, "cmd_str": shlex.join(cmd), "pid": proc.pid,
+                "pid_start": proc_start_id(proc.pid),
                 "status": "running", "started": now_iso(), "params": params,
                 "fixed_conditions": FIXED_CONDITIONS})
     job.pop("error", None)
@@ -512,10 +562,41 @@ def start_batch(base, params, count, seed_start, seed_step=1):
     return {"ok": True, "names": names, "jobs": jobs}
 
 
-def _wait_job(name, proc, log):
+def output_complete(name):
+    """出力が最後まで書かれているか（終了コードが分からないときの判定に使う）。"""
+    summary = load_yaml(RUNS / name / "summary.yaml")
+    return isinstance(summary, dict) and bool(summary.get("end time"))
+
+
+def failure_reason(name, rc=None):
+    """失敗の理由を、ログを読まなくても分かる日本語にする。"""
+    try:
+        with open(job_dir(name) / "run.log", "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 16384))
+            tail = f.read().decode("utf-8", errors="replace")
+    except OSError:
+        tail = ""
+    if "No space left on device" in tail:
+        return "ディスクの空きが無くなりました。不要な実行を削除してからやり直してください"
+    what = re.findall(r"what\(\):\s*(.+)", tail)
+    if what:
+        return f"CORSIKA がエラーで止まりました: {what[-1].strip()[:200]}"
+    fatal = re.findall(r"^FATAL:\s*(.+)$", tail, re.MULTILINE)
+    if fatal:
+        return f"コンテナを起動できませんでした: {fatal[-1].strip()[:200]}"
+    if rc in (-9, 137):
+        return "強制終了されました。メモリ不足の可能性があります（エネルギーか同時実行数を下げてください）"
+    if rc is None:
+        return "計算が途中で終わっています（PC や WSL の停止など）。もう一度実行してください"
+    return f"終了コード {rc} で止まりました。ログの最後の行を確認してください"
+
+
+def _wait_job(name, proc, log=None):
     rc = proc.wait()
     try:
-        log.close()
+        if log:
+            log.close()
     except Exception:
         pass
     with LOCK:
@@ -523,11 +604,62 @@ def _wait_job(name, proc, log):
         path = job_dir(name) / "job.json"
         job = read_json(path, {}) or {"name": name}
         if job.get("status") != "cancelled":
-            job["status"] = "done" if rc == 0 else "failed"
+            ok = rc == 0 if rc is not None else output_complete(name)
+            job["status"] = "done" if ok else "failed"
+            if not ok:
+                job["error"] = failure_reason(name, rc)
         job["exit_code"] = rc
         job["finished"] = now_iso()
         write_json(path, job)
         _pump_queue()
+
+
+def acquire_state_lock():
+    """
+    同じ runs/ を見るサーバが 2 つあると、順番待ちを二重に起動してしまう。
+    復元してよいのはロックを取れた 1 つだけ。返り値は持ち続けること（閉じると外れる）。
+    """
+    f = open(STATE / "server.lock", "w")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return f
+    except OSError:
+        f.close()
+        return None
+
+
+def restore_jobs():
+    """
+    前回のサーバが残したジョブを引き継ぐ。
+      - 動いているもの → 見張りを付け直す（同時実行数にも数える）
+      - 止まっていたもの → 出力から結末を確定する
+      - 順番待ち → 元の順番で列に戻す
+    """
+    waiting, adopted = [], 0
+    with LOCK:
+        for jd in sorted(JOBS.iterdir()) if JOBS.exists() else []:
+            job = read_json(jd / "job.json")
+            if not isinstance(job, dict) or not NAME_RE.match(jd.name):
+                continue
+            name, status = jd.name, job.get("status")
+            if status == "running" and job_alive(job):
+                proc = AdoptedProcess(job)
+                RUNNING[name] = proc
+                threading.Thread(target=_wait_job, args=(name, proc), daemon=True).start()
+                adopted += 1
+            elif status == "running":
+                ok = output_complete(name)
+                job["status"] = "done" if ok else "failed"
+                if not ok:
+                    job["error"] = failure_reason(name)
+                job["finished"] = now_iso()
+                write_json(jd / "job.json", job)
+            elif status == "queued":
+                waiting.append((job.get("queued") or "", name, job.get("params")))
+        waiting.sort(key=lambda w: w[:2])
+        QUEUE.extend({"name": n, "params": p} for _, n, p in waiting)
+        _pump_queue()
+    return adopted, len(waiting)
 
 
 def cancel_run(name):
@@ -545,7 +677,7 @@ def cancel_run(name):
             return {"ok": True, "was": "queued"}
         proc = RUNNING.get(name)
         pid = proc.pid if proc else job.get("pid")
-        if job.get("status") != "running" or not pid_alive(pid):
+        if job.get("status") != "running" or not job_alive(job):
             raise BadRequest("実行中ではありません")
         job["status"] = "cancelled"
         job["cancel_requested"] = now_iso()
@@ -555,9 +687,9 @@ def cancel_run(name):
     except ProcessLookupError:
         pass
     deadline = time.time() + 5
-    while time.time() < deadline and pid_alive(pid):
+    while time.time() < deadline and job_alive(job):
         time.sleep(0.2)
-    if pid_alive(pid):
+    if job_alive(job):
         try:
             os.killpg(int(pid), signal.SIGKILL)
         except ProcessLookupError:
@@ -581,7 +713,9 @@ def delete_run(name):
     out = RUNS / name
     jd = job_dir(name)
     with LOCK:
-        if name in RUNNING or any(q["name"] == name for q in QUEUE):
+        job = read_json(jd / "job.json")
+        if (name in RUNNING or any(q["name"] == name for q in QUEUE)
+                or ((job or {}).get("status") == "running" and job_alive(job))):
             raise BadRequest("実行中（または順番待ち）です。先に中止してください")
         if not out.exists() and not jd.exists():
             for root in EXTRA_RUN_ROOTS:
@@ -643,10 +777,17 @@ def list_plots(run_dir):
         return []
     out = []
     for stem in PLOT_STEMS:
-        for ext in PLOT_EXTS:
+        for ext in OUTPUT_EXTS:
             if (d / f"{stem}.{ext}").exists():
                 out.append(f"{stem}.{ext}")
     return out
+
+
+def plots_version(run_dir):
+    """図が作り直されたときだけ変わる値。画面側が画像を読み直すかどうかの目印。"""
+    d = run_dir / "plots"
+    times = [(d / f).stat().st_mtime_ns for f in list_plots(run_dir)]
+    return str(max(times)) if times else ""
 
 
 def run_info(name, run_dir, console):
@@ -656,11 +797,15 @@ def run_info(name, run_dir, console):
 
     status = (job or {}).get("status", "unknown")
     if job:
-        if status == "running" and not pid_alive(job.get("pid")):
+        if status == "running" and not job_alive(job):
             # F-14: サーバ再起動をまたいだジョブ。出力から実際の結末を推定する
             status = "done" if isinstance(summary, dict) and summary.get("end time") else "failed"
     elif isinstance(summary, dict):
         status = "done" if summary.get("end time") else "unknown"
+
+    error = (job or {}).get("error")
+    if status == "failed" and not error:
+        error = failure_reason(name, (job or {}).get("exit_code"))
 
     prog = read_progress(name) if console and status == "running" else None
 
@@ -680,8 +825,9 @@ def run_info(name, run_dir, console):
         "version": (config or {}).get("version") if isinstance(config, dict) else None,
         "particles": particle_counts(run_dir) if run_dir.exists() else None,
         "plots": list_plots(run_dir),
+        "plots_version": plots_version(run_dir),
         "exit_code": (job or {}).get("exit_code"),
-        "error": (job or {}).get("error"),
+        "error": error,
         "params": (job or {}).get("params"),
         "notes": (job or {}).get("notes", ""),
         "tags": (job or {}).get("tags", []),
@@ -742,7 +888,7 @@ def read_log(name, offset, grep=None, max_bytes=512 * 1024):
     path = job_dir(name) / "run.log"
     job = read_json(job_dir(name) / "job.json", {}) or {}
     status = job.get("status", "unknown")
-    if status == "running" and not pid_alive(job.get("pid")):
+    if status == "running" and not job_alive(job):
         status = "unknown"
     if not path.exists():
         return {"offset": 0, "size": 0, "data": "", "status": status}
@@ -792,7 +938,7 @@ def make_plots(names, opts, outdir_name=None, labels=None):
     if len(names) == 1 and not outdir_name:
         outdir = dirs[0] / "plots"
     else:
-        outdir = RUNS / ".compare" / (outdir_name or "_".join(names)[:80])
+        outdir = RUNS / ".compare" / check_name(outdir_name or "_".join(names)[:64])
         outdir.mkdir(parents=True, exist_ok=True)
 
     argv = [str(VENV_PY), str(PLOT_SCRIPT)]
@@ -801,13 +947,16 @@ def make_plots(names, opts, outdir_name=None, labels=None):
     argv += ["--output-dir", str(outdir)]
     argv += build_plot_argv(opts)
 
+    started = time.time_ns()
     r = subprocess.run(argv, capture_output=True, text=True, timeout=600, cwd=str(C8))
     err = "\n".join(l for l in r.stderr.splitlines() if "RadioProcess" not in l)
     files = []
     for stem in PLOT_STEMS:
-        for ext in PLOT_EXTS:
-            if (outdir / f"{stem}.{ext}").exists():
-                files.append(f"{stem}.{ext}")
+        for ext in OUTPUT_EXTS:
+            f = outdir / f"{stem}.{ext}"
+            # 前に作った図が残っていても、今回作ったものだけを返す
+            if f.exists() and f.stat().st_mtime_ns >= started - 5 * 10**7:   # ファイル時刻の粗さぶん
+                files.append(f.name)
     return {"ok": r.returncode == 0, "files": files, "outdir": str(outdir),
             "compare": len(names) > 1 or bool(outdir_name),
             "cmd": shlex.join(argv),
@@ -877,6 +1026,16 @@ def save_presets(items):
 
 # ---------------------------------------------------------------- env
 
+def doc_path(fn):
+    """マニュアル類の場所。リポジトリの中か、ひとつ上（~/corsika/ の配置）だけを見る。"""
+    if fn not in DOC_FILES:
+        return None
+    for d in (CONSOLE_DIR, CONSOLE_DIR.parent):
+        if (d / fn).is_file():
+            return d / fn
+    return None
+
+
 def env_info():
     st = shutil.disk_usage(str(C8)) if C8.exists() else None
     return {
@@ -885,6 +1044,7 @@ def env_info():
         "sif_md5_expected": SIF_MD5_EXPECTED,
         "apptainer": apptainer_version(),
         "venv_python": VENV_PY.exists(), "plot_script": PLOT_SCRIPT.exists(),
+        "manual": doc_path("manual.html") is not None,
         "runs_root": str(RUNS),
         "running": sorted(RUNNING.keys()),
         "queued": [q["name"] for q in QUEUE],
@@ -916,10 +1076,27 @@ class Handler(BaseHTTPRequestHandler):
             sys.stderr.write("%s  %s %s\n" % (datetime.now().strftime("%H:%M:%S"),
                                               self.command, self.path))
 
-    def _cors(self):
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+    def _foreign(self):
+        """
+        この画面以外からの呼び出しなら理由を返す。認証が無いので、ここで止めないと
+        ブラウザで開いた別のサイトから実行や削除ができてしまう。
+          - Host  : localhost か IP アドレスだけ（DNS リバインディング対策）
+          - Origin: ブラウザが付けてきたら、自分自身と一致すること
+        """
+        host = self.headers.get("Host") or ""
+        try:
+            name = (urlparse(f"//{host}").hostname or "").lower()
+        except ValueError:
+            name = ""
+        if name not in ("localhost", self.server.server_address[0], self.server.bind_name):
+            try:
+                ipaddress.ip_address(name)
+            except ValueError:
+                return "このホスト名では使えません。http://localhost で開いてください"
+        origin = self.headers.get("Origin")
+        if origin is not None and origin != f"http://{host}":
+            return "別のサイトからの操作は受け付けません"
+        return None
 
     def send_json(self, obj, code=200):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -927,7 +1104,6 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
-        self._cors()
         self.end_headers()
         self.wfile.write(body)
 
@@ -946,7 +1122,6 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
         else:
             self.send_header("Cache-Control", "no-cache")
-        self._cors()
         self.end_headers()
         self.wfile.write(data)
 
@@ -957,7 +1132,6 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         if download_as:
             self.send_header("Content-Disposition", f'attachment; filename="{download_as}"')
-        self._cors()
         self.end_headers()
         self.wfile.write(body)
 
@@ -972,17 +1146,17 @@ class Handler(BaseHTTPRequestHandler):
             raise BadRequest("JSON として読めません")
 
     # --- routes
-    def do_OPTIONS(self):
-        self.send_response(204)
-        self._cors()
-        self.end_headers()
-
     def do_GET(self):
+        why = self._foreign()
+        if why:
+            return self.send_json({"error": why}, 403)
         u = urlparse(self.path)
         p, q = u.path, parse_qs(u.query)
         try:
             if p in ("/", "/index.html"):
                 return self.send_file(CONSOLE_DIR / "index.html")
+            if p.lstrip("/") in DOC_FILES and doc_path(p.lstrip("/")):
+                return self.send_file(doc_path(p.lstrip("/")))
             if p.startswith("/assets/"):
                 target = (CONSOLE_DIR / "assets" / p[len("/assets/"):]).resolve()
                 if (CONSOLE_DIR / "assets").resolve() not in target.parents:
@@ -1022,7 +1196,7 @@ class Handler(BaseHTTPRequestHandler):
             if m:
                 name, fn = m.group(1), m.group(2)
                 stem, _, ext = fn.rpartition(".")
-                if stem not in PLOT_STEMS or ext not in PLOT_EXTS + ["csv"]:
+                if stem not in PLOT_STEMS or ext not in OUTPUT_EXTS:
                     return self.send_json({"error": "forbidden"}, 403)
                 base = (RUNS / ".compare" / name) if (q.get("compare") or [""])[0] == "1" \
                     else resolve_run_dir(name) / "plots"
@@ -1045,6 +1219,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"error": f"{e.__class__.__name__}: {e}"}, 500)
 
     def do_POST(self):
+        why = self._foreign()
+        if why:
+            return self.send_json({"error": why}, 403)
         p = urlparse(self.path).path
         try:
             body = self.read_body()
@@ -1108,12 +1285,20 @@ def main():
         d.mkdir(parents=True, exist_ok=True)
     srv = ThreadingHTTPServer((host, port), Handler)
     srv.daemon_threads = True
+    srv.bind_name = host.lower()
+    lock = acquire_state_lock()     # main が終わるまで持ち続ける
+    adopted, waiting = restore_jobs() if lock else (0, 0)
     print(f"CORSIKA 8 Console  →  http://{'localhost' if host == '127.0.0.1' else host}:{port}")
     print(f"  .sif       : {SIF}  ({'OK' if SIF.exists() else 'NOT FOUND'})")
     print(f"  apptainer  : {apptainer_version()}")
     print(f"  runs       : {RUNS}")
     print(f"  同時実行数 : {MAX_CONCURRENT}（環境変数 C8_MAX_CONCURRENT で変更）")
-    print("  Ctrl+C で停止（実行中のシミュレーションは止まらずに続きます）")
+    if adopted or waiting:
+        print(f"  引き継ぎ   : 実行中 {adopted} 件・順番待ち {waiting} 件")
+    if not lock:
+        print("!! 同じ runs/ を使うサーバが既に動いています。順番待ちの引き継ぎは行いません",
+              file=sys.stderr)
+    print("  Ctrl+C で停止（実行中のシミュレーションは止まらずに続き、順番待ちは次の起動で再開します）")
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
