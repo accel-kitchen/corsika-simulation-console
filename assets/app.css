@@ -155,6 +155,8 @@ details.group .field input,details.group .field select{background:var(--panel)}
 .errors{margin-top:10px;border:1px solid var(--bad);border-left-width:3px;background:var(--bad-soft);color:var(--bad);
   border-radius:6px;padding:8px 12px;font-size:13px}
 .errors ul{margin:0;padding-left:18px}
+.warns{margin-top:10px;border:1px solid var(--warn);border-left-width:3px;background:var(--warn-soft);color:var(--ink);
+  border-radius:6px;padding:8px 12px;font-size:13px}
 .log{background:var(--code-bg);color:var(--code-ink);border:1px solid var(--rule);border-radius:8px;padding:12px 14px;
   font-size:11.5px;line-height:1.55;height:420px;overflow:auto;white-space:pre-wrap;word-break:break-all}
 .log.empty{color:var(--ink-3)}

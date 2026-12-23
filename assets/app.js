@@ -345,6 +345,27 @@
     return { sec, text: `${text}${params.energy_range ? "（エネルギーの分布から見積り）" : ""} — 1 TeV=14 秒、100 TeV=39 分の実測から外挿した目安` };
   }
 
+  /**
+   * 原子核は、1 核子あたりのエネルギーが -T（高/低エネルギーモデルの切替）を下回ると空気と反応しない。
+   * この .sif の低エネルギー側のモデルが原子核を扱わないためで、エラーにならず「完了」になる。
+   * 該当するときだけ、知らせる文を返す。陽子と中性子（A=1）は対象外。
+   */
+  function noShowerWarning(p) {
+    const code = Math.abs(p.pdg ?? 0), byCode = code >= 1e9;   // 原子核の PDG コードは 10LZZZAAAI
+    const Z = byCode ? Math.floor(code / 1e4) % 1000 : p.Z;
+    const A = byCode ? Math.floor(code / 10) % 1000 : p.A;
+    const E = p.energy != null ? [p.energy] : p.energy_range;
+    if (!(A > 1) || !E) return "";
+    const min = A * Number(p.hadronModelTransitionEnergy ?? OPT.hadronModelTransitionEnergy.default);
+    if (Number(E[0]) >= min) return "";
+    // 表示どおりに入れれば足りるよう、3 桁で切り上げる
+    const unit = 10 ** (Math.floor(Math.log10(min)) - 2), need = fmtE(Math.ceil(min / unit) * unit);
+    const who = `${EL[Z] || `Z=${Z}`}-${A} 核`;
+    const tail = `${who}は約 ${need} より低いと空気との反応が計算されず、エラーも出ないまま「完了」になります。`;
+    return Number(E[E.length - 1]) < min ? `この条件ではシャワーが起きません。${tail}`
+      : `エネルギー範囲の低い側では、シャワーが起きません。${tail}`;
+  }
+
   function update() {
     syncModes();
     const { params, name, errors, batch } = collect();
@@ -353,6 +374,9 @@
     const eb = $("#errors");
     eb.hidden = errors.length === 0;
     eb.innerHTML = errors.length ? `<ul>${errors.map(e => `<li>${esc(e)}</li>`).join("")}</ul>` : "";
+    const warn = noShowerWarning(params), wb = $("#warns");
+    if (wb.textContent !== warn) wb.textContent = warn;
+    wb.hidden = !warn;
     $("#run").disabled = !state.online || errors.length > 0;
     $("#run").textContent = batch ? "まとめて実行" : "実行";
     return { params, name, errors, batch };
