@@ -14,6 +14,14 @@ Linux 単体でも動きます。
                 └──── 「再実行」で設定を戻して種だけ変える ────┘
 ```
 
+## 2 つの画面
+
+画面の上の「かんたん / くわしい」で切り替えます。最後に選んだ方をブラウザが覚えています。
+
+- **かんたん** — 粒子・エネルギー・角度・本数だけを選びます。終わると、日本語の説明が付いた図が自動で出ます。
+  鉄の原子核は 10 TeV から選べます（理由は下の「注意」を参照）
+- **くわしい** — 全オプション・ログ・履歴・比較・プロット設定。以下の説明はこちらの画面です
+
 ## できること
 
 - **フォームで全オプションを設定** — `c8_air_shower` のコマンドライン引数 31 個すべてに対応
@@ -65,8 +73,12 @@ python3 server.py
 source ~/venv/corsika8/bin/activate
 python plot_shower.py --input-dir ~/corsika8/runs/myrun --output-dir ~/corsika8/runs/myrun/plots
 python plot_shower.py --input-dir A --input-dir B --plots long,ldf --output-dir cmp   # 比較
+python plot_shower.py --input-dir A --output-dir out --lang ja   # 図の中の言葉を日本語に
 python plot_shower.py --help
 ```
+
+`--lang ja` は日本語フォントを探して使います（Noto Sans CJK JP、IPA など。WSL では Windows の游ゴシックやメイリオも）。
+見つからなければ英語で描きます。
 
 ## 置き場所
 
@@ -76,6 +88,7 @@ python plot_shower.py --help
 | 実行の出力 | `~/corsika8/runs/<実行名>/` |
 | ログ・メタ・FLUKA の副産物 | `~/corsika8/runs/.jobs/<実行名>/` |
 | プロット | `~/corsika8/runs/<実行名>/plots/` |
+| かんたんモードの図 | `~/corsika8/runs/<実行名>/plots_easy/` |
 | 比較プロット | `~/corsika8/runs/.compare/<名前>/` |
 | プリセット | `~/corsika8/runs/.console/presets.json` |
 | 解析用 venv | `~/venv/corsika8` |
@@ -109,7 +122,8 @@ python plot_shower.py --help
 ├── plot_shower.py   作図（CORSIKA 8 の Parquet を読んで図と CSV にする）
 └── assets/
     ├── app.css
-    ├── app.js       フォーム / コマンド生成 / API 呼び出し / ログ・履歴・プロット表示
+    ├── app.js       くわしい画面。フォーム / コマンド生成 / API 呼び出し / ログ・履歴・プロット表示
+    ├── easy.js      かんたんモード。選択肢・図の説明文・待ち時間の表示
     └── options.js   c8_air_shower のオプション定義
 ```
 
@@ -134,6 +148,10 @@ CORSIKA 8 は開発が続いている beta です。**バージョンによっ�
 解析結果には使ったコンテナ（ファイル名と MD5、DOI）と乱数種を必ず記録してください。
 コンソールは実行のたびに `runs/.jobs/<名前>/job.json` へコマンド全文・種・
 この `.sif` で固定されている条件（大気モデル・地磁気など）を残します。
+
+**原子核は、1 核子あたり約 80 GeV より低いエネルギーでは空気と反応しません。** 鉄（A=56）なら約 4.5 TeV が境目です。
+この `.sif` の低エネルギー側のモデルが原子核を扱わないためで、エラーにはならず「完了」になります
+（シャワーが起きず、地表の粒子はほぼ 0 個）。くわしい画面で原子核を選ぶときは注意してください。
 
 `-s` を省略すると種は毎回ランダムに決まります（`0` は固定種ではなく「自動」の意味）。
 コンソールは事故防止のため、開いた時点で種を自動採番してフォームに入れています。

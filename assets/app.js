@@ -35,12 +35,13 @@
   const pad = n => String(n).padStart(2, "0");
   const nowName = () => { const d = new Date(); return `run_${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`; };
   const nameUsed = n => state.runs.some(r => r.name === n || r.name === `${n}_001`);
-  /** 自動の実行名を入れる。既にある名前とは重ならないようにする。 */
-  function setAutoName() {
+  /** 日時から作る実行名。既にある名前とは重ならないようにする。 */
+  function freshName() {
     const base = nowName(); let n = base;
     for (let i = 2; nameUsed(n); i++) n = `${base}_${i}`;
-    state.autoName = n; $("#opt-name").value = n;
+    return n;
   }
+  function setAutoName() { state.autoName = $("#opt-name").value = freshName(); }
   const randSeed = () => { const a = new Uint32Array(1); crypto.getRandomValues(a); return a[0]; };
   const fmtE = g => g == null || !isFinite(g) ? "—"
     : g >= 1e9 ? `${+(g / 1e9).toPrecision(3)} EeV` : g >= 1e6 ? `${+(g / 1e6).toPrecision(3)} PeV`
@@ -112,7 +113,7 @@
   function resetPlotOptions() {
     for (const [id, v] of Object.entries(PLOT_DEFAULTS)) { const el = $("#" + id); if (el) el.value = v; }
     $("#p-longy").value = "log"; $("#p-ldfy").value = "log"; $("#p-ldfx").value = "log";
-    $("#p-fmt").value = "png"; $("#p-csv").checked = false;
+    $("#p-fmt").value = "png"; $("#p-lang").value = "en"; $("#p-csv").checked = false;
     $$(".pk").forEach(c => c.checked = DEFAULT_KINDS.includes(c.value));
     $$(".ps").forEach(c => c.checked = c.value !== "hadron");
   }
@@ -136,6 +137,7 @@
     o.ldf_yscale = $("#p-ldfy").value;
     o.ldf_xscale = $("#p-ldfx").value;
     o.format = $("#p-fmt").value;
+    o.lang = $("#p-lang").value;
     if ($("#p-csv").checked) o.csv = true;
     const lo = num("p-longxlo"), hi = num("p-longxhi");
     if (lo != null && hi != null && lo < hi) o.long_xlim = [lo, hi];
@@ -321,6 +323,8 @@
       s = 14 * Math.pow(1e3, -P) * integ(g + P) / integ(g);
     }
     if (!(s > 0) || !isFinite(s)) return NaN;
+    // 光や電子で始まるシャワーは、同じエネルギーの陽子より時間がかかる（1〜3 TeV の実測で約 1.5 倍）
+    if ([22, 11, -11].includes(Number(params.pdg))) s *= 1.5;
     const emcut = params.emcut != null ? Number(params.emcut) : 0.0005;
     if (emcut > 0.0005) s *= Math.pow(0.0005 / emcut, 0.5);
     return s * (params.nevent || 1);
@@ -395,6 +399,7 @@
       $("#banner-offline").hidden = false;
     }
     update();
+    window.C8Easy?.render();
   }
 
   // ------------------------------------------------------------ runs table
@@ -555,6 +560,7 @@
       // 自動の名前が他の実行とぶつかったら付け直す（手で入れた名前には触らない）
       if ($("#opt-name").value === state.autoName && nameUsed(state.autoName)) setAutoName();
       renderRuns(); syncCancelButton(); maybeNotify(); update();
+      window.C8Easy?.render();
     } catch { /* 次の周期で */ }
   }
 
@@ -731,6 +737,12 @@
     }[b.dataset.op] || (() => { }))();
   }
 
+  /** 履歴の該当行を開いて、そこまで移動する（かんたんモードから呼ばれる）。 */
+  function showRun(name) {
+    state.expanded.add(name); selectJob(name);
+    $(`#runs tr[data-name="${CSS.escape(name)}"]`)?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
   async function copyCmd() {
     const text = $("#cmd").textContent;
     try { await navigator.clipboard.writeText(text); }
@@ -779,6 +791,12 @@
     state.runsTimer = setInterval(async () => { if (!state.online) await checkEnv(); await refreshRuns(); }, 3000);
     setInterval(checkEnv, 30000);
   }
+
+  // かんたんモード（easy.js）が使う部品
+  window.C8 = {
+    state, $, $$, esc, api, postJSON, IS_FILE, LONG_RUN_SEC, fmtE, fmtDur, parseArgs, statusLabel,
+    estimateSeconds, randSeed, freshName, cancelRun, refreshRuns, showRun,
+  };
 
   document.addEventListener("DOMContentLoaded", init);
 })();

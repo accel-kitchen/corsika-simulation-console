@@ -16,6 +16,10 @@
     <span class="kicker">tanQ / 空気シャワーシミュレーション</span>
     <h1>CORSIKA 8 Console</h1>
   </div>
+  <div class="switch" id="view-switch" role="group" aria-label="画面の切り替え">
+    <button type="button" data-view="easy" aria-pressed="true">かんたん</button>
+    <button type="button" data-view="detail" aria-pressed="false">くわしい</button>
+  </div>
   <div class="status" id="status" aria-live="polite">
     <span class="pill" id="pill-server">サーバ: 確認中…</span>
     <span class="pill" id="pill-sif">.sif</span>
@@ -29,9 +33,62 @@
   <b>サーバに接続できません。</b>
   WSL のターミナルで、このコンソールのフォルダに移動して <code>python3 server.py</code> を実行し、
   <a href="http://localhost:8765">http://localhost:8765</a> を開いてください。
-  それまでは右の「コマンド」をコピーしてターミナルに貼れば、同じ設定で手動実行できます。
+  <span class="only-detail">それまでは右の「コマンド」をコピーしてターミナルに貼れば、同じ設定で手動実行できます。</span>
 </div>
 
+<!-- ================= かんたん ================= -->
+<main class="easy" id="view-easy" hidden>
+  <div class="col">
+    <form class="card" id="e-form" autocomplete="off">
+      <p class="lead">宇宙から高いエネルギーの粒子が飛び込むと、空気とぶつかって粒子がどんどん増えます。これを空気シャワーといいます。条件を選んで、起こしてみましょう。</p>
+      <fieldset><legend>1. 何を飛び込ませますか</legend><div class="chips c3" id="e-primary"></div></fieldset>
+      <fieldset><legend>2. エネルギーは</legend><div class="chips c5" id="e-energy"></div>
+        <p class="cap" id="e-energy-note"></p></fieldset>
+      <fieldset><legend>3. どの角度から</legend><div class="chips c4" id="e-angle"></div></fieldset>
+      <fieldset><legend>4. 何本起こしますか</legend><div class="chips c3" id="e-count"></div></fieldset>
+      <p class="etime">かかる時間の目安 <b class="pace" id="e-time"></b></p>
+      <p class="cap" id="e-time-note"></p>
+      <button type="submit" class="btn primary big" id="e-run" disabled>シミュレーションを始める</button>
+      <p class="msg" id="e-msg" role="alert"></p>
+    </form>
+
+    <details class="card words">
+      <summary class="card-sum"><h2>ことばの説明</h2></summary>
+      <dl>
+        <dt>TeV（テラ電子ボルト）</dt><dd>エネルギーの単位です。1 TeV は、飛んでいる蚊 1 匹の運動エネルギーと同じくらい。それを粒子 1 個が持っています。</dd>
+        <dt>電子・陽電子</dt><dd>電子はマイナスの電気を持つ軽い粒子、陽電子はプラスの電気を持つその仲間です。空気の中では早く止まります。</dd>
+        <dt>ミューオン</dt><dd>電子の仲間で、約 200 倍重い粒子です。空気を通り抜けやすく、地表までよく届きます。</dd>
+        <dt>光（ガンマ線）</dt><dd>目に見える光よりずっとエネルギーの高い光です。光が電子と陽電子の組に変わり、それらがまた光を出す。このくり返しで数が増えます。</dd>
+        <dt>通ってきた空気の量（g/cm²）</dt><dd>1 cm² の筒を考えたとき、粒子が通った所までに入っている空気の重さです。真上から地面までは約 1030 g/cm² あります。</dd>
+      </dl>
+    </details>
+  </div>
+
+  <div class="col">
+    <section class="card" id="e-result">
+      <div class="card-h">
+        <h2 id="e-title">結果</h2>
+        <div class="row-tight">
+          <button type="button" class="btn small danger" id="e-cancel" hidden>中止</button>
+          <button type="button" class="btn small" id="e-detail" hidden>くわしい画面で見る</button>
+        </div>
+      </div>
+      <p id="e-say" role="status"></p>
+      <div id="e-result-body"></div>
+      <details class="elog" id="e-logbox" hidden>
+        <summary>計算の記録（ログ）</summary>
+        <pre class="log" id="e-log"></pre>
+      </details>
+    </section>
+    <section class="card" id="e-recent-card" hidden>
+      <h2>これまでの結果</h2>
+      <ul class="recent" id="e-recent"></ul>
+    </section>
+  </div>
+</main>
+
+<!-- ================= くわしい ================= -->
+<div id="view-detail">
 <details class="fixed-note" id="fixed-note">
   <summary>シミュレーション条件</summary>
   <div class="fixed-grid" id="fixed-grid"></div>
@@ -310,6 +367,10 @@
         <select id="p-fmt"><option value="png" selected>PNG</option><option value="pdf">PDF</option><option value="svg">SVG</option></select>
       </div>
       <div class="field">
+        <label for="p-lang">図の中の言葉</label>
+        <select id="p-lang"><option value="en" selected>英語</option><option value="ja">日本語</option></select>
+      </div>
+      <div class="field">
         <label>マーカー（最小 / 最大 / 透過）</label>
         <div class="row">
           <input type="number" id="p-mmin" min="1" max="200" step="1" value="6" aria-label="最小">
@@ -367,6 +428,7 @@
 </section>
 
 <div id="compare-out"></div>
+</div>
 
 <footer class="foot">
   <span>CORSIKA 8 <code>icrc2025-beta2</code> · DOI 10.5281/zenodo.18195386 · 出力は <code>~/corsika8/runs/</code></span>
@@ -374,5 +436,6 @@
 
 <script src="assets/options.js"></script>
 <script src="assets/app.js"></script>
+<script src="assets/easy.js"></script>
 </body>
 </html>

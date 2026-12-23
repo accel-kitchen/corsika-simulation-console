@@ -141,7 +141,15 @@ PLOT_ALLOWED = {
     "zmax":       dict(flag="--zmax", type="float", min=1, max=120),
     "trails":     dict(flag="--trails", type="int", min=0, max=5000),
     "csv":        dict(flag="--csv", type="flag"),
+    "lang":       dict(flag="--lang", type="choice", choices=["en", "ja"]),
 }
+
+# かんたんモードの図。くわしい画面で作る図（plots/）とは別の場所に置き、互いに上書きしない
+EASY_DIR = "plots_easy"
+EASY_VERSION = 1                       # 図や要点の中身を変えたら上げる（古いものは作り直す）
+EASY_PLOT_OPTIONS = {"plots": ["shower3d_full", "footprint", "long", "ldf"],
+                     "species": ["photon", "em", "muon"], "lang": "ja"}
+EASY_LOCKS = {}                        # name -> Lock（同じ実行の図を二重に作らない）
 
 LOCK = threading.Lock()
 RUNNING = {}          # name -> Popen（再起動前から動いていたものは AdoptedProcess）
@@ -917,6 +925,62 @@ def read_log(name, offset, grep=None, max_bytes=512 * 1024):
             "data": chunk.decode("utf-8", errors="replace"), "status": status}
 
 
+def plottable_dirs(names):
+    """作図できる状態かを確かめて、出力ディレクトリの一覧を返す。"""
+    dirs = [resolve_run_dir(n) for n in names]
+    for n, d in zip(names, dirs):
+        if not (d / "summary.yaml").exists():
+            raise BadRequest(f"{n}: summary.yaml が無いのでまだ読めません（実行中か失敗）")
+    if not VENV_PY.exists():
+        raise BadRequest(f"venv の Python が見つかりません: {VENV_PY}")
+    if not PLOT_SCRIPT.exists():
+        raise BadRequest(f"plot_shower.py が見つかりません: {PLOT_SCRIPT}")
+    return dirs
+
+
+def easy_report(name):
+    """
+    かんたんモード用の図と要点の数値を返す。作ってあればそれを、無ければ作って返す。
+    画面を 2 つ開いていても 1 回しか作らないよう、実行ごとに順番に処理する。
+    """
+    check_name(name)
+    for _ in range(30):
+        with LOCK:
+            busy = name in RUNNING or any(q["name"] == name for q in QUEUE)
+            gate = EASY_LOCKS.setdefault(name, threading.Lock())
+        # 出力が書き終わっていれば、終了処理が済むまでの一瞬なので待つ
+        if not busy or not output_complete(name):
+            break
+        time.sleep(0.1)
+    if busy:
+        raise BadRequest(f"{name}: まだ計算が終わっていません")
+    with gate:
+        run_dir = plottable_dirs([name])[0]
+        outdir = run_dir / EASY_DIR
+        saved = read_json(outdir / "report.json")
+        if (isinstance(saved, dict) and saved.get("version") == EASY_VERSION
+                and all((outdir / f).exists() for f in saved.get("files", []))):
+            return saved
+        argv = [str(VENV_PY), str(PLOT_SCRIPT), "--input-dir", str(run_dir), "--label", name,
+                "--output-dir", str(outdir), "--json", *build_plot_argv(EASY_PLOT_OPTIONS)]
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=600, cwd=str(C8))
+        made = {}
+        for line in r.stdout.splitlines():
+            if line.startswith("{"):
+                try:
+                    made = json.loads(line)
+                except ValueError:
+                    pass
+        if not made.get("files"):
+            err = [l for l in r.stderr.splitlines() if l.strip() and "RadioProcess" not in l]
+            raise BadRequest("図を作れませんでした: " + (err[-1] if err else "理由は不明です")[:300])
+        report = {"name": name, "version": EASY_VERSION, "lang": made.get("lang", "en"),
+                  "files": made["files"], "facts": (made.get("facts") or [{}])[0],
+                  "made": now_iso()}
+        write_json(outdir / "report.json", report)
+        return report
+
+
 def make_plots(names, opts, outdir_name=None, labels=None):
     """
     プロット生成。names が複数なら重ね描き（E-6）。
@@ -926,14 +990,7 @@ def make_plots(names, opts, outdir_name=None, labels=None):
         names = [names]
     if not names:
         raise BadRequest("run を 1 つ以上指定してください")
-    dirs = [resolve_run_dir(n) for n in names]
-    for n, d in zip(names, dirs):
-        if not (d / "summary.yaml").exists():
-            raise BadRequest(f"{n}: summary.yaml が無いのでまだ読めません（実行中か失敗）")
-    if not VENV_PY.exists():
-        raise BadRequest(f"venv の Python が見つかりません: {VENV_PY}")
-    if not PLOT_SCRIPT.exists():
-        raise BadRequest(f"plot_shower.py が見つかりません: {PLOT_SCRIPT}")
+    dirs = plottable_dirs(names)
 
     if len(names) == 1 and not outdir_name:
         outdir = dirs[0] / "plots"
@@ -1204,6 +1261,12 @@ class Handler(BaseHTTPRequestHandler):
                     check_name(name)
                     return self.send_file(base / fn)
                 return self.send_file(base / fn)
+            m = re.match(r"^/api/runs/([^/]+)/easy/([^/]+)$", p)
+            if m:
+                name, fn = m.group(1), m.group(2)
+                if fn not in [f"{stem}.png" for stem in PLOT_STEMS]:
+                    return self.send_json({"error": "forbidden"}, 403)
+                return self.send_file(resolve_run_dir(name) / EASY_DIR / fn)
             m = re.match(r"^/api/runs/([^/]+)$", p)
             if m:
                 name = check_name(m.group(1))
@@ -1254,6 +1317,9 @@ class Handler(BaseHTTPRequestHandler):
             m = re.match(r"^/api/runs/([^/]+)/plot$", p)
             if m:
                 return self.send_json(make_plots([m.group(1)], body.get("options")))
+            m = re.match(r"^/api/runs/([^/]+)/easy$", p)
+            if m:
+                return self.send_json(easy_report(m.group(1)))
             return self.send_json({"error": "not found"}, 404)
         except BadRequest as e:
             return self.send_json({"error": str(e)}, 400)

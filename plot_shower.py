@@ -20,7 +20,8 @@ CORSIKA 8 の出力を可視化する。
     shower3d_full 3D 全体図。注入点から地表まで、地表の粒子も全部入れる
     all         上の全部
 
-図中のラベルは英語。matplotlib に日本語フォントが無い環境でも化けないようにするため。
+図中のラベルは既定で英語。--lang ja で日本語になる。日本語フォントが見つからない環境では、
+文字化けを避けるため自動で英語に戻す。
 """
 
 import argparse
@@ -36,6 +37,7 @@ import matplotlib.patheffects as pe
 import matplotlib.pyplot as plt
 import numpy as np
 import yaml
+from matplotlib.ticker import MaxNLocator
 
 from corsika.io import Library
 
@@ -56,6 +58,49 @@ SURFACE = "#fcfcfb"
 FIXED_CONDITIONS = (
     "Atmosphere: US-Std (Keilhauer) · B-field: uniform 50 µT along x · "
     "profile binning: 10 g/cm² — all fixed in this build"
+)
+
+LANG = "en"
+
+
+def tr(en, ja):
+    """図中の文字。--lang ja のときだけ日本語にする。"""
+    return ja if LANG == "ja" else en
+
+
+# 日本語フォントの候補。前から順に探す。WSL では Windows 側のフォントも使える
+JA_FONT_FAMILIES = ["Noto Sans CJK JP", "Noto Sans JP", "IPAexGothic", "IPAGothic",
+                    "TakaoGothic", "VL Gothic", "Hiragino Sans", "Yu Gothic", "Meiryo"]
+JA_FONT_FILES = [("YuGothM.ttc", "YuGothB.ttc"), ("meiryo.ttc", "meiryob.ttc"),
+                 ("BIZ-UDGothicR.ttc", "BIZ-UDGothicB.ttc"), ("msgothic.ttc",)]
+JA_FONT_DIRS = ["/mnt/c/Windows/Fonts", "C:/Windows/Fonts"]
+
+
+def find_ja_font():
+    """使える日本語フォントの名前を返す。無ければ None。"""
+    from matplotlib import font_manager as fm
+    have = {f.name for f in fm.fontManager.ttflist}
+    for fam in JA_FONT_FAMILIES:
+        if fam in have:
+            return fam
+    for d in JA_FONT_DIRS:
+        for files in JA_FONT_FILES:
+            paths = [os.path.join(d, f) for f in files]
+            if not os.path.exists(paths[0]):
+                continue
+            try:
+                for p in paths:
+                    if os.path.exists(p):
+                        fm.fontManager.addfont(p)
+                return fm.FontProperties(fname=paths[0]).get_name()
+            except Exception as e:
+                print(f"  [warn] フォントを読めません: {paths[0]} ({e})", file=sys.stderr)
+    return None
+
+
+FIXED_CONDITIONS_JA = (
+    "大気: 米国標準大気 (Keilhauer) · 磁場: x 方向に一様 50 µT · "
+    "深さの刻み: 10 g/cm² — このバージョンでは固定"
 )
 
 SPECIES = {
@@ -161,6 +206,7 @@ class Run:
         self.config = self.lib.config or {}
         self.names = list(self.lib.names)
         self._cache = {}
+        self.ldf_points = 0      # 横方向分布で実際に描けた点の数（いちばん多い粒子種）
         self.units = self._read_units("particles")
         self.meta = parse_args_string(self.config.get("args", ""))
         self.summary = self._read_yaml("summary.yaml") or {}
@@ -211,8 +257,17 @@ class Run:
         return max(n, 1)
 
     def title(self):
+        n = self.n_showers
+        if LANG == "ja":
+            return self.title_ja() + (f"・{n} 本" if n > 1 else "")
         s = self.meta.get("desc", self.label)
-        return f"{s}, {self.n_showers} showers" if self.n_showers > 1 else s
+        return f"{s}, {n} showers" if n > 1 else s
+
+    def title_ja(self):
+        prim = self.meta["primary"]
+        prim = {"Proton": "陽子", "Photon": "光（ガンマ線）", "Electron": "電子", "Muon": "ミューオン",
+                "Fe-56": "鉄の原子核", "He-4": "ヘリウムの原子核"}.get(prim, prim)
+        return f"{prim}・{self.meta['energy_text']}・天頂角 {self.meta['zenith']:g}°"
 
 
 def parse_args_string(args):
@@ -267,6 +322,7 @@ def parse_args_string(args):
         estr = f"{lo:g}–{hi:g} GeV"
     else:
         estr = "?"
+    out["energy_text"] = estr
     out["desc"] = f"{out['primary']}, {estr}, zenith {out['zenith']:g}°"
     return out
 
@@ -274,6 +330,24 @@ def parse_args_string(args):
 # --------------------------------------------------------------------------
 # 描画の共通部品
 # --------------------------------------------------------------------------
+def apply_lang(lang):
+    """図の言語を決める。日本語フォントが無ければ英語のまま。"""
+    global LANG
+    LANG = "en"
+    if lang != "ja":
+        return
+    fam = find_ja_font()
+    if not fam:
+        print("  [warn] 日本語フォントが見つからないので、図は英語で描きます", file=sys.stderr)
+        return
+    LANG = "ja"
+    # 日本語フォントに無い記号は DejaVu Sans で補う
+    plt.rcParams["font.family"] = [fam, "DejaVu Sans"]
+    for key, name in (("photon", "光（ガンマ線）"), ("em", "電子・陽電子"),
+                      ("muon", "ミューオン"), ("hadron", "ハドロン")):
+        SPECIES[key]["label"] = name
+
+
 def apply_style(opt):
     plt.rcParams.update({
         "figure.facecolor": SURFACE, "axes.facecolor": SURFACE,
@@ -314,7 +388,7 @@ def fig_title(fig, title, subtitle=None, note=None):
 
 def fixed_note(fig):
     """D-1 / D-2 の明示 — 変えられない前提を図に必ず残す。"""
-    fig.text(0.005, 0.004, FIXED_CONDITIONS, fontsize=7.2, color=INK_3,
+    fig.text(0.005, 0.004, tr(FIXED_CONDITIONS, FIXED_CONDITIONS_JA), fontsize=7.2, color=INK_3,
              ha="left", va="bottom")
 
 
@@ -421,7 +495,7 @@ def subtitle_for(runs, extra=""):
     if len(runs) == 1:
         s = runs[0].title()
     else:
-        s = f"{len(runs)} runs compared"
+        s = tr(f"{len(runs)} runs compared", f"{len(runs)} 件を比較")
     return f"{s}   ·   {extra}" if extra else s
 
 
@@ -468,8 +542,8 @@ def charged_profile(run):
 
 def plot_longitudinal(runs, opt, outdir, source="profile"):
     stem = "shower_longitudinal" if source == "profile" else "shower_production"
-    title = ("Longitudinal shower development" if source == "profile"
-             else "Production profile")
+    title = (tr("Longitudinal shower development", "粒子の数の移り変わり") if source == "profile"
+             else tr("Production profile", "粒子が生まれた深さ"))
     species = opt.species
     multi = len(runs) > 1
     rc = run_colors(runs)
@@ -494,7 +568,7 @@ def plot_longitudinal(runs, opt, outdir, source="profile"):
             ax.set_title(SPECIES[key]["label"], fontsize=11, color=INK_2, loc="left")
             set_scales(ax, opt, "long")
             ax.grid(True, which="major", color=INK_3, alpha=0.18, lw=0.7)
-            ax.set_xlabel("Slant depth $X$  (g/cm$^2$)")
+            ax.set_xlabel(tr("Slant depth $X$  (g/cm$^2$)", "通ってきた空気の量 $X$  (g/cm$^2$)"))
             ax.set_ylabel("$N(X)$")
         for ax in axes.flat[len(species):]:
             ax.remove()
@@ -516,12 +590,13 @@ def plot_longitudinal(runs, opt, outdir, source="profile"):
                         solid_capstyle="round")
                 entries.append((x, yy, label, color))
                 rows += [dict(run=r.label, species=key, X=a, N=b) for a, b in zip(x, y)]
-        ax.set_xlabel("Slant depth $X$  (g/cm$^2$)")
-        ax.set_ylabel("Number of particles  $N(X)$")
+        ax.set_xlabel(tr("Slant depth $X$  (g/cm$^2$)", "通ってきた空気の量 $X$  (g/cm$^2$)"))
+        ax.set_ylabel(tr("Number of particles  $N(X)$", "粒子の数  $N(X)$"))
         set_scales(ax, opt, "long")
         ax.grid(True, which="major", color=INK_3, alpha=0.18, lw=0.7)
-        ax.margins(x=0.16)
-        if len(entries) > 1:
+        # 日本語は Xmax の文字が長い。上に余白を取り、線の端の名前と重複する凡例は省く
+        ax.margins(x=0.16, y=tr(0.05, 0.14))
+        if len(entries) > (4 if LANG == "ja" else 1):
             ax.legend(loc="upper right", ncol=2, fontsize=9, labelcolor=INK_2)
         title_block(ax, title, subtitle_for(runs))
         # Xmax。比較のときは 1 本だけ線を引くと誤解するので出さない
@@ -530,7 +605,8 @@ def plot_longitudinal(runs, opt, outdir, source="profile"):
             if y is not None and np.nanmax(y) > 0:
                 xmax = x[int(np.nanargmax(y))]
                 ax.axvline(xmax, color=INK_3, lw=0.8, ls=(0, (4, 3)), zorder=0)
-                ax.annotate(f"$X_\\mathrm{{max}}\\approx{xmax:.0f}$ g/cm$^2$ (charged)",
+                ax.annotate(tr(f"$X_\\mathrm{{max}}\\approx{xmax:.0f}$ g/cm$^2$ (charged)",
+                               f"電気を持つ粒子が最も多い所  約 {xmax:.0f} g/cm$^2$"),
                             xy=(xmax, 0.985), xycoords=ax.get_xaxis_transform(),
                             xytext=(6, 0), textcoords="offset points",
                             color=INK_2, fontsize=9, va="top")
@@ -559,7 +635,7 @@ def plot_footprint(runs, opt, outdir):
     for ax, r in zip(axes.flat, runs):
         df = r.get("particles")
         if df is None or len(df) == 0:
-            ax.text(0.5, 0.5, "no particles", ha="center", va="center",
+            ax.text(0.5, 0.5, tr("no particles", "地表に届いた粒子はありません"), ha="center", va="center",
                     transform=ax.transAxes, color=INK_3)
             continue
         groups = species_split(df, opt.species)
@@ -587,8 +663,8 @@ def plot_footprint(runs, opt, outdir):
         ax.set_ylim(-lim, lim)
         ax.set_aspect("equal")
         L = r.length_unit
-        ax.set_xlabel(f"x  ({L})")
-        ax.set_ylabel(f"y  ({L})")
+        ax.set_xlabel(tr(f"x  ({L})", f"x 方向の位置  ({L})"))
+        ax.set_ylabel(tr(f"y  ({L})", f"y 方向の位置  ({L})"))
         ax.grid(True, color=INK_3, alpha=0.18, lw=0.7)
         ax.axhline(0, color=INK_3, lw=0.7, alpha=0.5, zorder=1)
         ax.axvline(0, color=INK_3, lw=0.7, alpha=0.5, zorder=1)
@@ -600,7 +676,8 @@ def plot_footprint(runs, opt, outdir):
         sub = r.title() if multi else subtitle_for(runs)
         extra = []
         if n_out:
-            extra.append(f"{n_out} outside ({opt.footprint_percentile:g}th pct)")
+            extra.append(tr(f"{n_out} outside ({opt.footprint_percentile:g}th pct)",
+                            f"図の外に {n_out} 個"))
         if extra:
             sub += "   ·   " + ", ".join(extra)
         if multi:
@@ -608,7 +685,8 @@ def plot_footprint(runs, opt, outdir):
             ax.annotate(sub, xy=(0, 1.012), xycoords="axes fraction",
                         color=INK_2, fontsize=9, va="bottom")
         else:
-            title_block(ax, "Particle footprint at the observation level", sub)
+            title_block(ax, tr("Particle footprint at the observation level",
+                               "地表に届いた粒子の位置"), sub)
     for ax in axes.flat[n:]:
         ax.remove()
     fig.tight_layout()
@@ -657,21 +735,36 @@ def plot_ldf(runs, opt, outdir):
             ax.plot(centre, dens, color=color, lw=2.0, marker="o", ms=5,
                     mec=SURFACE, mew=0.8, label=label, ls=ls)
             entries.append((centre, dens, label, color))
+            r.ldf_points = max(r.ldf_points, int(np.isfinite(dens).sum()))
             rows += [dict(run=r.label, species=key, r=a, density=b, count=int(c),
                           weighted_count=d, showers=r.n_showers)
                      for a, b, c, d in zip(centre, dens, cnt, wsum)]
     L = runs[0].length_unit
-    ax.set_xlabel(f"Distance from shower core  ({L})")
-    ax.set_ylabel(f"Particle density per shower  (1/{L}$^2$)")
-    set_scales(ax, opt, "ldf")
-    ax.grid(True, which="major", color=INK_3, alpha=0.18, lw=0.7)
-    ax.grid(True, which="minor", color=INK_3, alpha=0.08, lw=0.5)
-    ax.margins(x=0.18)
-    if entries:
+    ax.set_xlabel(tr(f"Distance from shower core  ({L})", f"中心からの距離  ({L})"))
+    ax.set_ylabel(tr(f"Particle density per shower  (1/{L}$^2$)",
+                     f"1 {L}$^2$ あたりの粒子の数（シャワー 1 本あたり）"))
+    if any(np.isfinite(e[1]).any() for e in entries):
+        set_scales(ax, opt, "ldf")
+        ax.grid(True, which="major", color=INK_3, alpha=0.18, lw=0.7)
+        ax.grid(True, which="minor", color=INK_3, alpha=0.08, lw=0.5)
+        ax.margins(x=0.18)
         ax.legend(loc="upper right", fontsize=9, labelcolor=INK_2)
-    sub = subtitle_for(runs, f"bins <{opt.ldf_min_count} particles omitted"
-                             + (f";  {inner_total} inside {opt.ldf_rmin:g} {L}" if inner_total else ""))
-    title_block(ax, "Lateral distribution", sub)
+    else:
+        # 描ける点が無い。対数軸にすると範囲が決まらず失敗するので、理由だけを書く
+        for line in list(ax.lines):
+            line.remove()
+        entries = []
+        ax.set_xticks([])
+        ax.set_yticks([])
+        ax.text(0.5, 0.5, tr("too few particles to draw a distribution",
+                             "地表に届いた粒子が少なすぎて、描けません"),
+                ha="center", va="center", transform=ax.transAxes, color=INK_3)
+    sub = subtitle_for(runs, tr(f"bins <{opt.ldf_min_count} particles omitted",
+                                f"{opt.ldf_min_count} 個より少ない区間は省略")
+                             + (tr(f";  {inner_total} inside {opt.ldf_rmin:g} {L}",
+                                   f"、{opt.ldf_rmin:g} {L} より内側に {inner_total} 個")
+                                if inner_total else ""))
+    title_block(ax, tr("Lateral distribution", "中心からの距離と、粒子の混み具合"), sub)
     if len(entries) <= 4:
         end_labels(ax, entries, log_y=(opt.ldf_yscale == "log"))
     fig.tight_layout()
@@ -702,19 +795,21 @@ def plot_energyloss(runs, opt, outdir):
         if not multi:
             i = int(np.nanargmax(y))
             ax.axvline(x[i], color=INK_3, lw=0.8, ls=(0, (4, 3)), zorder=0)
-            ax.annotate(f"peak $\\approx${x[i]:.0f} g/cm$^2$",
+            ax.annotate(tr(f"peak $\\approx${x[i]:.0f} g/cm$^2$", f"最大  約 {x[i]:.0f} g/cm$^2$"),
                         xy=(x[i], 0.985), xycoords=ax.get_xaxis_transform(),
                         xytext=(6, 0), textcoords="offset points",
                         color=INK_2, fontsize=9, va="top")
-    ax.set_xlabel("Slant depth $X$  (g/cm$^2$)")
-    ax.set_ylabel("Energy deposit  $dE/dX$  (GeV per g/cm$^2$)")
+    ax.set_xlabel(tr("Slant depth $X$  (g/cm$^2$)", "通ってきた空気の量 $X$  (g/cm$^2$)"))
+    ax.set_ylabel(tr("Energy deposit  $dE/dX$  (GeV per g/cm$^2$)",
+                     "空気に渡したエネルギー  $dE/dX$  (GeV / (g/cm$^2$))"))
     set_scales(ax, opt, "eloss")
     ax.grid(True, which="major", color=INK_3, alpha=0.18, lw=0.7)
     ax.margins(x=0.16)
     if multi:
         ax.legend(loc="upper right", fontsize=9, labelcolor=INK_2)
         end_labels(ax, entries, log_y=(opt.eloss_yscale == "log"))
-    title_block(ax, "Energy deposit in the atmosphere", subtitle_for(runs))
+    title_block(ax, tr("Energy deposit in the atmosphere", "空気に渡したエネルギー"),
+                subtitle_for(runs))
     fig.tight_layout()
     import pandas as pd
     dump_csv(opt, outdir, "shower_energyloss", pd.DataFrame(rows))
@@ -762,9 +857,9 @@ def plot_interactions(runs, opt, outdir):
                label=lab if multi else None, edgecolor=SURFACE, linewidth=1.5)
     ax.set_xticks(np.arange(len(keys)))
     ax.set_xticklabels([SPECIES[k]["label"] for k in keys], fontsize=9)
-    ax.set_ylabel("Secondaries per shower")
+    ax.set_ylabel(tr("Secondaries per shower", "生まれた粒子の数（シャワー 1 本あたり）"))
     ax.grid(True, axis="y", color=INK_3, alpha=0.18, lw=0.7)
-    ax.set_title("By particle type", fontsize=11, color=INK_2, loc="left")
+    ax.set_title(tr("By particle type", "粒子の種類"), fontsize=11, color=INK_2, loc="left")
     if multi:
         ax.legend(fontsize=9, labelcolor=INK_2)
 
@@ -772,14 +867,14 @@ def plot_interactions(runs, opt, outdir):
     ax = axes[1]
     ax.set_xscale("log")
     ax.set_yscale(opt.inter_yscale)
-    ax.set_xlabel("Momentum  |p|  (GeV/c)")
-    ax.set_ylabel("Secondaries per shower")
+    ax.set_xlabel(tr("Momentum  |p|  (GeV/c)", "運動量 |p|  (GeV/c)"))
+    ax.set_ylabel(tr("Secondaries per shower", "生まれた粒子の数（シャワー 1 本あたり）"))
     ax.grid(True, which="major", color=INK_3, alpha=0.18, lw=0.7)
-    ax.set_title("Momentum distribution", fontsize=11, color=INK_2, loc="left")
+    ax.set_title(tr("Momentum distribution", "運動量の分布"), fontsize=11, color=INK_2, loc="left")
     if multi:
         ax.legend(fontsize=9, labelcolor=INK_2)
 
-    top = fig_title(fig, "First interactions", subtitle_for(runs))
+    top = fig_title(fig, tr("First interactions", "最初の衝突で生まれた粒子"), subtitle_for(runs))
     fig.tight_layout(rect=(0, 0.02, 1, top))
     dump_csv(opt, outdir, "shower_interactions", pd.DataFrame(rows))
     return save(fig, opt, outdir, "shower_interactions")
@@ -875,9 +970,10 @@ def plot_shower3d(runs, opt, outdir, full=False):
     step = max(1, int(vis.sum()) // 150)
     idx = np.where(vis)[0]
     for a, b in zip(idx[:-step:step], idx[step::step]):
-        wgt = float(np.clip(n_tot[a] / nmax, 0.0, 1.0))
+        # 最大でも 1 個なら一次粒子が飛んでいるだけなので、細い線のままにする
+        wgt = float(np.clip(n_tot[a] / nmax, 0.0, 1.0)) if nmax > 1.0 else 0.0
         ax.plot(ax_x[a:b + 1] / 1000.0, ax_y[a:b + 1] / 1000.0, ax_z[a:b + 1] / 1000.0,
-                color=C_PHOTON, lw=0.8 + 9.0 * wgt, alpha=0.9, solid_capstyle="round",
+                color=INK_2, lw=0.8 + 9.0 * wgt, alpha=0.9, solid_capstyle="round",
                 zorder=4)
 
     # --- 到達方向のトレイル。ground の nx,ny,nz は実データ ---
@@ -949,12 +1045,16 @@ def plot_shower3d(runs, opt, outdir, full=False):
         ax.scatter([ax_x[0] / 1000.0], [ax_y[0] / 1000.0], [ztop / 1000.0],
                    s=60, color=INK, marker="v", zorder=6, depthshade=False)
         ax.text(ax_x[0] / 1000.0, ax_y[0] / 1000.0, ztop / 1000.0 * 1.005,
-                f"injection  {ztop / 1000:.0f} km", color=INK, fontsize=8.5,
+                tr(f"injection  {ztop / 1000:.0f} km", f"入ってきた所  {ztop / 1000:.0f} km"), color=INK, fontsize=8.5,
                 ha="center", va="bottom", path_effects=halo_t)
-        mark(i0, f"first interaction  {ax_z[i0] / 1000:.0f} km", dy=0.02)
-        mark(imax, f"$X_{{max}}$ {X[imax]:.0f} g/cm²  ({ax_z[imax] / 1000:.1f} km)", dy=0.02)
-    else:
-        mark(imax, f"$X_{{max}}$ {X[imax]:.0f} g/cm²  ({ax_z[imax] / 1000:.1f} km)")
+        # 一度も反応しなかったシャワーでは、どちらの印も意味を持たないので付けない
+        if len(first):
+            mark(i0, tr(f"first interaction  {ax_z[i0] / 1000:.0f} km",
+                        f"最初の反応  {ax_z[i0] / 1000:.0f} km"), dy=0.02)
+    peak = tr(f"$X_{{max}}$ {X[imax]:.0f} g/cm²  ({ax_z[imax] / 1000:.1f} km)",
+              f"粒子が最も多い所  {ax_z[imax] / 1000:.1f} km")
+    if nmax > 1.0:
+        mark(imax, peak, **({"dy": 0.02} if full else {}))
 
     # 地表の面
     gl = lim / 1000.0
@@ -964,10 +1064,12 @@ def plot_shower3d(runs, opt, outdir, full=False):
 
     ax.set_xlabel("x  (km)")
     ax.set_ylabel("y  (km)")
-    ax.set_zlabel("altitude  (km)")
+    ax.set_zlabel(tr("altitude  (km)", "高さ  (km)"))
     ax.set_zlim(obs / 1000.0, ztop / 1000.0)
     ax.set_xlim(-gl, gl)
     ax.set_ylim(-gl, gl)
+    ax.xaxis.set_major_locator(MaxNLocator(5))
+    ax.yaxis.set_major_locator(MaxNLocator(5))
     ax.set_box_aspect((1, 1, 1.9 if full else 1.15))
     ax.view_init(elev=opt.elev, azim=opt.azim)
     ax.grid(True)
@@ -975,9 +1077,10 @@ def plot_shower3d(runs, opt, outdir, full=False):
         pane.pane.set_facecolor(SURFACE)
         pane.pane.set_edgecolor(INK_3)
         pane.pane.set_alpha(0.35)
-    ax.legend(loc="upper left", fontsize=9, labelcolor=INK_2, markerscale=2.4,
-              bbox_to_anchor=(-0.02, 0.98))
-    extra = "axis width ∝ charged N(X)"
+    if ax.get_legend_handles_labels()[0]:
+        ax.legend(loc="upper left", fontsize=9, labelcolor=INK_2, markerscale=2.4,
+                  bbox_to_anchor=(-0.02, 0.98))
+    extra = tr("axis width ∝ charged N(X)", "線の太さは、電気を持つ粒子の数")
     if full:
         # 縦横で縮尺が違う。何倍違うのかを書いておかないと形を誤解する
         # 縦と横で 1 単位あたりの km が違う。どちらがどれだけ誇張されているかを書く。
@@ -987,30 +1090,71 @@ def plot_shower3d(runs, opt, outdir, full=False):
         km_per_unit_xy = max(2 * lim, 1.0)
         ratio = km_per_unit_z / km_per_unit_xy
         if ratio >= 1.5:
-            scale = (f"Horizontal scale exaggerated ×{ratio:.0f} relative to vertical — "
-                     "a real shower is far thinner than it looks here. ")
+            scale = tr(f"Horizontal scale exaggerated ×{ratio:.0f} relative to vertical — "
+                       "a real shower is far thinner than it looks here. ",
+                       f"横を縦の {ratio:.0f} 倍に広げて描いています（実際はもっと細い）。")
         elif ratio <= 0.67:
-            scale = (f"Vertical scale exaggerated ×{1 / ratio:.0f} relative to horizontal. ")
+            scale = tr(f"Vertical scale exaggerated ×{1 / ratio:.0f} relative to horizontal. ",
+                       f"縦を横の {1 / ratio:.0f} 倍に伸ばして描いています。")
         else:
-            scale = "Horizontal and vertical scales are within ×1.5 of each other. "
-        extra += f";  all {int(len(df)) if df is not None else 0} recorded ground particles shown"
-        note = (scale + "Not particle tracks; altitudes from the US-Std atmosphere "
-                "used by the simulation.")
-        title = "Whole shower, injection to ground (3D)"
+            scale = tr("Horizontal and vertical scales are within ×1.5 of each other. ",
+                       "縦と横の縮尺はほぼ同じです。")
+        # 描いた粒子種だけを数える（既定ではハドロンを描かない）
+        n_rec = (sum(len(g) for g in species_split(df, opt.species).values())
+                 if df is not None else 0)
+        extra += tr(f";  all {n_rec} recorded ground particles shown",
+                    f"、床の点は地表に届いた粒子 {n_rec} 個")
+        note = scale + tr("Not particle tracks; altitudes from the US-Std atmosphere "
+                          "used by the simulation.",
+                          "粒子 1 個ずつの通り道ではありません。")
+        title = tr("Whole shower, injection to ground (3D)", "シャワーの全体像")
     else:
         if opt.trails > 0:
-            extra += f";  trails = arrival directions of ≤{opt.trails} particles per species"
+            extra += tr(f";  trails = arrival directions of ≤{opt.trails} particles per species",
+                        f"、細い線は届いた向き（種類ごとに最大 {opt.trails} 個）")
         if n_out:
-            extra += f";  {n_out} beyond the view"
-        note = ("Not particle tracks — this build writes no track output. "
-                "Altitudes from the US-Std atmosphere used by the simulation.")
-        title = "Shower axis and ground footprint (3D)"
+            extra += tr(f";  {n_out} beyond the view", f"、図の外に {n_out} 個")
+        note = tr("Not particle tracks — this build writes no track output. "
+                  "Altitudes from the US-Std atmosphere used by the simulation.",
+                  "粒子 1 個ずつの通り道ではありません。")
+        title = tr("Shower axis and ground footprint (3D)", "シャワーの軸と、地表に届いた粒子")
     top = fig_title(fig, title, subtitle_for([r], extra), note)
     # 全体図は縦に長く軸ラベルが下端の注記とぶつかるので、下の余白を広めに取る
     fig.tight_layout(rect=(0, 0.045 if full else 0.015, 1, top))
     stem = "shower_3d_full" if full else "shower_3d"
     dump_csv(opt, outdir, stem, pd.DataFrame(rows))
     return save(fig, opt, outdir, stem)
+
+
+# --------------------------------------------------------------------------
+# 要点の数値 — 画面で「何個届いたか」を文章にするため
+# --------------------------------------------------------------------------
+def run_facts(run):
+    """
+    図と同じ基準で、結果の要点を数値にする。粒子数はシャワー 1 本あたり（重み込み）。
+    interacted が False なら、一次粒子が空気と一度も反応しなかった。
+    """
+    n = run.n_showers
+    out = dict(showers=n, ground=None, ground_total=None, interacted=None,
+               xmax=None, xmax_height_km=None, ldf_points=run.ldf_points)
+    df = run.get("particles")
+    if df is not None:
+        g = species_split(df, SPECIES_ORDER)
+        out["ground"] = {k: float(weights_of(v).sum()) / n for k, v in g.items()}
+        out["ground_total"] = sum(out["ground"].values())
+    x, y = charged_profile(run)
+    if y is not None and len(y):
+        prof = run.get("profile").groupby("X", as_index=False).mean(numeric_only=True)
+        phot = np.nan_to_num(prof["photon"].to_numpy()) if "photon" in prof.columns else 0.0
+        # 一次粒子そのものも 1 個と数えられるので、合計が 1 を超えたかどうかで見る
+        out["interacted"] = bool(np.max(y + phot) > 1.0)
+        if out["interacted"] and np.max(y) > 1.0:
+            i = int(np.argmax(y))
+            cos_t = max(math.cos(math.radians(run.meta["zenith"])), 1e-3)
+            out["xmax"] = float(x[i])
+            out["xmax_height_km"] = max(float(ATM.height(float(x[i]) * cos_t)),
+                                        run.meta["obs_level"]) / 1000.0
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -1069,7 +1213,10 @@ def build_parser():
                    help="3D で到達方向のトレイルを描く粒子数（種ごと。0 で描かない）")
     # 出力（E-10）
     p.add_argument("--csv", action="store_true", help="図に使った数値を CSV でも出す")
-    p.add_argument("--json", action="store_true", help="結果を JSON で標準出力に出す")
+    p.add_argument("--json", action="store_true",
+                   help="作った図の一覧と要点の数値を JSON で標準出力に出す")
+    p.add_argument("--lang", default="en", choices=["en", "ja"],
+                   help="図の中の言葉。ja は日本語フォントが見つかったときだけ効く")
     return p
 
 
@@ -1104,6 +1251,7 @@ def main():
         print(f"  [warn] run が {len(runs)} 個。色は {len(SLOTS)} 色までなので "
               f"見分けがつきにくくなります", file=sys.stderr)
 
+    apply_lang(opt.lang)
     apply_style(opt)
     outdir = os.path.abspath(os.path.expanduser(opt.output_dir))
 
@@ -1135,7 +1283,8 @@ def main():
 
     if opt.json:
         print("---JSON---")
-        print(json.dumps({"files": [os.path.basename(m) for m in made],
+        print(json.dumps({"files": [os.path.basename(m) for m in made], "lang": LANG,
+                          "facts": [run_facts(r) for r in runs],
                           "fixed_conditions": FIXED_CONDITIONS}, ensure_ascii=False))
     return 0 if made else 1
 
