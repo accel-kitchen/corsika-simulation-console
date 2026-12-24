@@ -10,6 +10,7 @@ Python 3 の標準ライブラリだけで動く（venv も pip も不要）。
 ブラウザから localhost でそのまま届く。
 """
 
+import errno
 import fcntl
 import ipaddress
 import json
@@ -35,6 +36,8 @@ HOME = Path.home()
 C8 = HOME / "corsika8"
 SIF = C8 / "corsika8-icrc2025.sif"
 SIF_MD5_EXPECTED = "79ad7707ef31009bb132c0e0ff2bc836"
+SIF_SIZE_EXPECTED = 2527666176         # 途中で切れたダウンロードを見分ける
+ZENODO_FILES = "https://zenodo.org/records/18195386/files"
 RUNS = C8 / "runs"
 JOBS = RUNS / ".jobs"
 STATE = RUNS / ".console"              # プリセットなどコンソール側の設定
@@ -1093,6 +1096,173 @@ def doc_path(fn):
     return None
 
 
+# ---------------------------------------------------------------- 診断
+
+STARTED_AT = time.time()
+DIAG_LOCK = threading.Lock()
+_DIAG_LAST = (0.0, None)               # (調べ終えた時刻, 結果)
+
+# 解析用 Python の中で動かす。足りないライブラリと、使える日本語フォントを調べる
+_PY_CHECK = """
+import importlib, json, sys
+missing = []
+for m in ("numpy", "pandas", "pyarrow", "yaml", "matplotlib", "corsika"):
+    try:
+        importlib.import_module(m)
+    except Exception as e:
+        missing.append([m, f"{e.__class__.__name__}: {e}"])
+font = None
+if not missing:
+    sys.path.insert(0, sys.argv[1])
+    import plot_shower
+    font = plot_shower.find_ja_font()
+print(json.dumps({"missing": missing, "font": font, "python": sys.version.split()[0]}))
+"""
+
+
+def code_version():
+    """手元のファイルの版。git で入れていなければ None。"""
+    try:
+        r = subprocess.run(["git", "-C", str(CONSOLE_DIR), "log", "-1", "--format=%h (%cs)"],
+                           capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout.strip() or None
+
+
+def code_stale():
+    """起動したあとに server.py が新しくなっているか（更新したのに入れ直していない）。"""
+    try:
+        return Path(__file__).stat().st_mtime > STARTED_AT
+    except OSError:
+        return False
+
+
+def _run_check(argv, timeout):
+    """(終了コード, 標準出力, エラーの最後の行) を返す。動かせなければ終了コードは None。"""
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
+                           stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return None, "", f"{timeout} 秒待っても終わりませんでした"
+    except OSError as e:
+        return None, "", str(e)
+    lines = r.stderr.strip().splitlines()
+    return r.returncode, r.stdout, lines[-1].strip()[:300] if lines else ""
+
+
+def _diagnose():
+    out = []
+
+    def add(level, title, detail, fix=(), link=None):
+        # level: ok / warn（一部が使えない）/ bad（シミュレーションができない）
+        out.append({"level": level, "title": title, "detail": detail,
+                    "fix": list(fix), "link": link})
+
+    # --- コンテナを動かす仕組み
+    has_apptainer = shutil.which("apptainer") is not None
+    if has_apptainer:
+        add("ok", "Apptainer", apptainer_version())
+    else:
+        add("bad", "Apptainer", "計算プログラムを動かすための Apptainer が入っていません。Ubuntu なら次の順で入ります。",
+            ["sudo add-apt-repository -y ppa:apptainer/ppa",
+             "sudo apt update && sudo apt install -y apptainer"],
+            "https://apptainer.org/docs/admin/main/installation.html")
+
+    # --- 計算プログラム
+    get_sif = f"mkdir -p {C8} && wget -c -O {SIF} {ZENODO_FILES}/{SIF.name}"
+    size = SIF.stat().st_size if SIF.is_file() else None
+    if size is None:
+        add("bad", "計算プログラム（.sif）",
+            f"{SIF} がありません。約 2.5 GB あるので、ダウンロードには時間がかかります。",
+            [get_sif], "https://zenodo.org/records/18195386")
+    elif size < SIF_SIZE_EXPECTED:
+        add("bad", "計算プログラム（.sif）",
+            f"ファイルが小さすぎます（{size / 1e9:.2f} GB。正しくは {SIF_SIZE_EXPECTED / 1e9:.2f} GB）。"
+            "ダウンロードが途中で切れたようです。同じコマンドで続きから取り直せます。",
+            [get_sif], "https://zenodo.org/records/18195386")
+    else:
+        note = "" if size == SIF_SIZE_EXPECTED else "（動作を確認した版とは大きさが違います）"
+        add("ok" if not note else "warn", "計算プログラム（.sif）", f"{size / 1e9:.2f} GB{note}")
+
+    # --- 実際にコンテナが動くか
+    if has_apptainer and size is not None and size >= SIF_SIZE_EXPECTED:
+        rc, _, err = _run_check(["apptainer", "exec", str(SIF), "true"], 60)
+        if rc == 0:
+            add("ok", "コンテナの起動", "動きます")
+        else:
+            add("bad", "コンテナの起動", f"コンテナを動かせませんでした: {err or f'終了コード {rc}'}",
+                link="https://apptainer.org/docs/admin/main/installation.html")
+
+    # --- 図を作る Python
+    venv = VENV_PY.parent.parent
+    pip = f'{VENV_PY.parent}/pip install matplotlib "corsika @ {ZENODO_FILES}/corsika-icrc2025.tar.gz#subdirectory=python"'
+    if not VENV_PY.exists():
+        add("warn", "図を作る Python", f"{venv} がありません。計算はできますが、図が出ません。",
+            ["sudo apt install -y python3-venv", f"python3 -m venv {venv}", pip])
+    else:
+        rc, text, err = _run_check([str(VENV_PY), "-B", "-c", _PY_CHECK, str(PLOT_SCRIPT.parent)], 120)
+        try:
+            got = json.loads(text.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            got = None
+        if got is None:
+            add("warn", "図を作る Python", f"うまく動きません。計算はできますが、図が出ません: {err or f'終了コード {rc}'}")
+        elif got["missing"]:
+            add("warn", "図を作る Python",
+                f"ライブラリが足りないか、読み込めません（{', '.join(m for m, _ in got['missing'])}）。"
+                f"計算はできますが、図が出ません。最初のエラー: {got['missing'][0][1][:200]}", [pip])
+        else:
+            add("ok", "図を作る Python", f"Python {got['python']}・必要なライブラリあり")
+            if got["font"]:
+                add("ok", "日本語のフォント", got["font"])
+            else:
+                add("warn", "日本語のフォント", "見つからないので、図の中の言葉は英語になります。",
+                    ["sudo apt install -y fonts-noto-cjk"])
+
+    # --- 出力の置き場所
+    place = next(d for d in (RUNS, *RUNS.parents) if d.exists())
+    if not os.access(place, os.W_OK | os.X_OK):
+        add("bad", "出力の置き場所", f"{place} に書き込めません。フォルダの持ち主と権限を確認してください。")
+    free = shutil.disk_usage(str(place)).free
+    if free < 1e9:
+        add("bad", "ディスクの空き", f"残り {free / 1e9:.1f} GB しかありません。不要な実行を削除してください。")
+    elif free < 5e9:
+        add("warn", "ディスクの空き", f"残り {free / 1e9:.1f} GB です。大きな計算の前に、不要な実行を削除してください。")
+    else:
+        add("ok", "ディスクの空き", f"{free / 1e9:.0f} GB")
+    return out
+
+
+def diagnose():
+    """必要なものが揃っているかを実際に動かして調べる。続けて呼ばれたら直前の結果を返す。"""
+    global _DIAG_LAST
+    with DIAG_LOCK:
+        when, last = _DIAG_LAST
+        if last is None or time.time() - when > 5:
+            last = _diagnose()
+            _DIAG_LAST = (time.time(), last)
+    return last
+
+
+def print_diagnosis():
+    """端末向けの診断。シミュレーションができない問題があれば 1 を返す。"""
+    checks = diagnose()
+    mark = {"ok": "[ OK ]", "warn": "[注意]", "bad": "[不足]"}
+    print("CORSIKA 8 Console の診断\n")
+    for c in checks:
+        print(f"{mark[c['level']]} {c['title']}: {c['detail']}")
+        for cmd in c["fix"]:
+            print(f"         $ {cmd}")
+        if c["link"]:
+            print(f"         参考: {c['link']}")
+    levels = {c["level"] for c in checks}
+    print("\n" + ("シミュレーションができない問題があります。[不足] から直してください。" if "bad" in levels
+                  else "シミュレーションはできます。[注意] の項目は一部の機能だけに関わります。" if "warn" in levels
+                  else "すべて揃っています。"))
+    return 1 if "bad" in levels else 0
+
+
 def env_info():
     st = shutil.disk_usage(str(C8)) if C8.exists() else None
     return {
@@ -1102,6 +1272,8 @@ def env_info():
         "apptainer": apptainer_version(),
         "venv_python": VENV_PY.exists(), "plot_script": PLOT_SCRIPT.exists(),
         "manual": doc_path("manual.html") is not None,
+        "stale": code_stale(),
+        "pid": os.getpid(),
         "runs_root": str(RUNS),
         "running": sorted(RUNNING.keys()),
         "queued": [q["name"] for q in QUEUE],
@@ -1221,6 +1393,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_file(target)
             if p == "/api/env":
                 return self.send_json(env_info())
+            if p == "/api/diag":
+                return self.send_json({"checks": diagnose(), "version": code_version()})
             if p == "/api/presets":
                 return self.send_json({"presets": load_presets()})
             if p == "/api/runs":
@@ -1336,6 +1510,8 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     host, port = HOST_DEFAULT, PORT_DEFAULT
     args = sys.argv[1:]
+    if args == ["--check"]:
+        sys.exit(print_diagnosis())
     if args:
         try:
             port = int(args[0])
@@ -1349,7 +1525,14 @@ def main():
                   file=sys.stderr)
     for d in (RUNS, JOBS, STATE):
         d.mkdir(parents=True, exist_ok=True)
-    srv = ThreadingHTTPServer((host, port), Handler)
+    try:
+        srv = ThreadingHTTPServer((host, port), Handler)
+    except OSError as e:
+        if e.errno != errno.EADDRINUSE:
+            raise
+        print(f"ポート {port} は、ほかのプログラムが使っています。"
+              f"別の番号で起動してください（例: ./console.sh start {port + 10}）", file=sys.stderr)
+        sys.exit(1)
     srv.daemon_threads = True
     srv.bind_name = host.lower()
     lock = acquire_state_lock()     # main が終わるまで持ち続ける

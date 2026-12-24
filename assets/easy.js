@@ -91,9 +91,9 @@
   function blocked() {
     const v = state.env;
     if (!state.online || !v) return "サーバにつながっていません";
-    if (!v.sif_exists) return "計算プログラム（.sif ファイル）が見つかりません。README の「必要なもの」を確認してください";
-    if (!/version/i.test(String(v.apptainer || ""))) return "Apptainer が見つかりません。README の「必要なもの」を確認してください";
-    if (!v.venv_python || !v.plot_script) return "図を作るための Python が見つかりません。README の「必要なもの」を確認してください";
+    if (!v.sif_exists) return "計算プログラム（.sif ファイル）が見つかりません。画面の上の「診断」で直し方が分かります";
+    if (!/version/i.test(String(v.apptainer || ""))) return "Apptainer が見つかりません。画面の上の「診断」で直し方が分かります";
+    if (!v.venv_python || !v.plot_script) return "図を作るための Python が見つかりません。画面の上の「診断」で直し方が分かります";
     return "";
   }
 

@@ -26,15 +26,39 @@
     <span class="pill" id="pill-apptainer">apptainer</span>
     <span class="pill" id="pill-disk">ディスク</span>
   </div>
+  <button type="button" class="toplink" id="diag-open">診断</button>
   <a class="toplink" id="manual-link" href="../manual.html" target="_blank" rel="noopener">マニュアル ↗</a>
 </header>
 
 <div class="banner warn" id="banner-offline" hidden>
   <b>サーバに接続できません。</b>
-  WSL のターミナルで、このコンソールのフォルダに移動して <code>python3 server.py</code> を実行し、
-  <a href="http://localhost:8765">http://localhost:8765</a> を開いてください。
+  デスクトップに「CORSIKA 8 Console」のアイコンがあれば、それを開いてください。
+  無ければ WSL（Linux）のターミナルで、このコンソールのフォルダに移動して <code>./console.sh</code> を実行してください。
   <span class="only-detail">それまでは右の「コマンド」をコピーしてターミナルに貼れば、同じ設定で手動実行できます。</span>
 </div>
+
+<div class="banner warn" id="banner-setup" hidden>
+  <b id="setup-what"></b> 足りないものと直し方は、診断で分かります。
+  <button type="button" class="btn small" id="setup-open">診断を開く</button>
+</div>
+
+<div class="banner warn" id="banner-stale" hidden>
+  <b>新しい版が入っています。</b>
+  コンソールのフォルダで <code>./console.sh restart</code> を実行してから、このページを再読み込みしてください。計算中のシミュレーションは止まりません。
+</div>
+
+<dialog class="diag" id="diag" aria-labelledby="diag-title">
+  <div class="card-h">
+    <h2 id="diag-title">診断</h2>
+    <div class="row-tight">
+      <button type="button" class="btn small" id="diag-again">もう一度調べる</button>
+      <button type="button" class="btn small" id="diag-close">閉じる</button>
+    </div>
+  </div>
+  <p class="msg" id="diag-sum" role="status"></p>
+  <ul class="checks" id="diag-list"></ul>
+  <p class="cap" id="diag-ver"></p>
+</dialog>
 
 <!-- ================= かんたん ================= -->
 <main class="easy" id="view-easy" hidden>

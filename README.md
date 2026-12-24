@@ -49,13 +49,26 @@ Linux 単体でも動きます。
 ```bash
 git clone https://github.com/accel-kitchen/corsika-simulation-console.git
 cd corsika-simulation-console
-python3 server.py
+./console.sh
 ```
 
-ブラウザで <http://localhost:8765> を開きます。WSL2 ならポート転送が効くので、
+裏で起動して、ブラウザで <http://localhost:8765> を開きます。WSL2 ならポート転送が効くので、
 **Windows 側のブラウザから `localhost` でそのまま届きます**。
 
-ポートを変えるなら `python3 server.py 8080`。
+| コマンド | 内容 |
+|---|---|
+| `./console.sh` | 起動してブラウザで開く。ポートを変えるなら `./console.sh start 8080` |
+| `./console.sh stop` | 止める |
+| `./console.sh restart` | 入れ直す。ポートと `C8_` で始まる環境変数は引き継ぐ |
+| `./console.sh update` | GitHub から最新版を取り込み、必要なら入れ直す |
+| `./console.sh status` | 動いているかどうかと、版 |
+| `./console.sh doctor` | 必要なものが揃っているかを調べ、直し方を表示する |
+| `./console.sh log` | サーバの表示（`~/corsika8/runs/.console/server.log`） |
+| `./console.sh shortcut` | デスクトップに、ダブルクリックで起動できるアイコンを作る |
+
+うまく動かないときは、画面の右上の「診断」か `./console.sh doctor` を見てください。
+
+`python3 server.py [ポート] [アドレス]` で、ターミナルの前面で動かすこともできます。
 
 サーバを起動せずに `index.html` を直接開いた場合は、**コマンド生成器**として動きます
 （フォームとコマンドのプレビューは使え、実行ボタンだけ無効になります）。
@@ -117,6 +130,7 @@ python plot_shower.py --help
 
 ```
 .
+├── console.sh       起動・停止・更新・診断・アイコン作成
 ├── server.py        API サーバ（apptainer の起動・ログ・中止・削除・プロット生成）
 ├── index.html       画面
 ├── plot_shower.py   作図（CORSIKA 8 の Parquet を読んで図と CSV にする）

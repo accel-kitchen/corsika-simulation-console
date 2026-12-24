@@ -415,12 +415,18 @@
       man.href = state.env.manual ? "/manual.html" : README_URL;
       man.textContent = state.env.manual ? "マニュアル ↗" : "使い方 ↗";
       $("#banner-offline").hidden = true;
+      const lack = [!/version/i.test(ap) && "Apptainer", !state.env.sif_exists && "計算プログラム（.sif）",
+        !state.env.venv_python && "図を作る Python"].filter(Boolean);
+      $("#setup-what").textContent = `${lack.join("、")} が見つかりません。`;
+      $("#banner-setup").hidden = !lack.length;
+      $("#banner-stale").hidden = !state.env.stale;
     } catch {
       state.online = false; state.env = null;
       setPill("#pill-server", "bad", "サーバ未接続");
       setPill("#pill-sif", "", ".sif ?"); setPill("#pill-apptainer", "", "apptainer ?");
       setPill("#pill-disk", "", "ディスク ?");
       $("#banner-offline").hidden = false;
+      $("#banner-setup").hidden = true; $("#banner-stale").hidden = true;
     }
     update();
     window.C8Easy?.render();
@@ -767,11 +773,46 @@
     $(`#runs tr[data-name="${CSS.escape(name)}"]`)?.scrollIntoView({ behavior: "smooth", block: "start" });
   }
 
-  async function copyCmd() {
-    const text = $("#cmd").textContent;
+  async function copyText(text, b) {
     try { await navigator.clipboard.writeText(text); }
-    catch { const ta = document.createElement("textarea"); ta.value = text; document.body.appendChild(ta); ta.select(); document.execCommand("copy"); ta.remove(); }
-    const b = $("#copy"), t = b.textContent; b.textContent = "コピーしました"; setTimeout(() => (b.textContent = t), 1200);
+    catch {
+      // 開いているダイアログの外は選択できないので、ボタンの隣に置く
+      const ta = document.createElement("textarea"); ta.value = text; b.after(ta); ta.select(); document.execCommand("copy"); ta.remove();
+    }
+    b.textContent = "コピーしました"; setTimeout(() => (b.textContent = "コピー"), 1200);
+  }
+
+  // ------------------------------------------------------------ 診断
+  const DIAG_MARK = { ok: "OK", warn: "注意", bad: "不足" };
+
+  async function runDiag() {
+    const dlg = $("#diag"), sum = $("#diag-sum"), again = $("#diag-again");
+    if (!dlg.open) dlg.showModal();
+    if (again.disabled) return;   // 調べている最中
+    again.disabled = true;
+    sum.className = "msg"; sum.textContent = "調べています…（はじめは 10 秒ほどかかることがあります）";
+    $("#diag-list").innerHTML = ""; $("#diag-ver").textContent = "";
+    try {
+      const { checks, version } = await api("/api/diag");
+      const has = l => checks.some(c => c.level === l);
+      sum.className = `msg ${has("bad") ? "bad" : "ok"}`;
+      sum.textContent = has("bad") ? "シミュレーションができない問題があります。「不足」から直してください。"
+        : has("warn") ? "シミュレーションはできます。「注意」の項目は一部の機能だけに関わります。" : "すべて揃っています。";
+      $("#diag-list").innerHTML = checks.map(c => `<li class="${c.level}">
+        <span class="mark">${DIAG_MARK[c.level]}</span>
+        <div><b>${esc(c.title)}</b><p>${esc(c.detail)}</p>
+          ${c.fix.length ? `<p class="how">WSL（Linux）のターミナルで${c.fix.length > 1 ? "、上から順に" : "次を"}実行します。</p>` : ""}
+          ${c.fix.map(f => `<div class="fix"><code>${esc(f)}</code><button type="button" class="btn small" data-copy="${esc(f)}">コピー</button></div>`).join("")}
+          ${c.link ? `<p><a href="${esc(c.link)}" target="_blank" rel="noopener">くわしい説明 ↗</a></p>` : ""}
+        </div></li>`).join("");
+      $("#diag-ver").textContent = version ? `コンソールの版: ${version}` : "";
+      checkEnv();   // 直したあとなら、画面の警告も消す
+    } catch (e) {
+      sum.className = "msg bad";
+      sum.textContent = state.online ? `調べられませんでした: ${e.message}`
+        : "サーバにつながっていないので、調べられません。ターミナルでは ./console.sh doctor で調べられます。";
+    }
+    again.disabled = false;
   }
 
   // ------------------------------------------------------------ init
@@ -787,7 +828,12 @@
     $$("#batch-count, #batch-seed, #batch-step").forEach(el => el.addEventListener("input", update));
     $("#run").addEventListener("click", startRun);
     $("#cancel").addEventListener("click", () => cancelRun());
-    $("#copy").addEventListener("click", copyCmd);
+    $("#copy").addEventListener("click", e => copyText($("#cmd").textContent, e.currentTarget));
+    $("#diag-open").addEventListener("click", runDiag);
+    $("#setup-open").addEventListener("click", runDiag);
+    $("#diag-again").addEventListener("click", runDiag);
+    $("#diag-close").addEventListener("click", () => $("#diag").close());
+    $("#diag-list").addEventListener("click", e => { const b = e.target.closest("[data-copy]"); if (b) copyText(b.dataset.copy, b); });
     $("#runs").addEventListener("click", onRunsClick);
     $("#runs").addEventListener("input", onNoteInput);
     $("#compare").addEventListener("click", comparePlots);
