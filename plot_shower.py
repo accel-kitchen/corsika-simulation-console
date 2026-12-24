@@ -1149,12 +1149,91 @@ def run_facts(run):
         # 一次粒子そのものも 1 個と数えられるので、合計が 1 を超えたかどうかで見る
         out["interacted"] = bool(np.max(y + phot) > 1.0)
         if out["interacted"] and np.max(y) > 1.0:
-            i = int(np.argmax(y))
-            cos_t = max(math.cos(math.radians(run.meta["zenith"])), 1e-3)
-            out["xmax"] = float(x[i])
-            out["xmax_height_km"] = max(float(ATM.height(float(x[i]) * cos_t)),
-                                        run.meta["obs_level"]) / 1000.0
+            out["xmax"] = float(x[int(np.argmax(y))])
+            out["xmax_height_km"] = height_km(run, out["xmax"])
     return out
+
+
+def cos_zenith(run):
+    return max(math.cos(math.radians(run.meta["zenith"])), 1e-3)
+
+
+def height_km(run, depth):
+    """斜めに測った深さ [g/cm²] → 地面からの高さではなく、海抜の高度 [km]。"""
+    return max(float(ATM.height(depth * cos_zenith(run))), run.meta["obs_level"]) / 1000.0
+
+
+# --------------------------------------------------------------------------
+# 9) ミッション用の比較（かんたんモード）
+# --------------------------------------------------------------------------
+def shower_profiles(run):
+    """荷電粒子数 N_ch(X) を、シャワー 1 本ずつに分けて返す。(X, 番号, 本数 × 深さの表)"""
+    df = run.get("profile")
+    if df is None or "shower" not in df or "charged" not in df:
+        return None, [], None
+    t = df.pivot_table(index="shower", columns="X", values="charged", fill_value=0.0)
+    return t.columns.to_numpy(dtype=float), list(t.index), np.nan_to_num(t.to_numpy(dtype=float))
+
+
+def shower_facts(run):
+    """シャワー 1 本ごとの要点。平均だけでは見えない、毎回のばらつきを示すために使う。"""
+    x, ids, prof = shower_profiles(run)
+    df = run.get("particles")
+    groups = species_split(df, SPECIES_ORDER) if df is not None else {}
+    out = []
+    for i, sid in enumerate(ids):
+        ground = {k: float(weights_of(v[v["shower"] == sid]).sum()) for k, v in groups.items()}
+        j = int(np.argmax(prof[i]))
+        reacted = bool(prof[i][j] > 1.0)
+        out.append(dict(ground=ground, ground_total=sum(ground.values()), nmax=float(prof[i][j]),
+                        xmax=float(x[j]) if reacted else None,
+                        xmax_height_km=height_km(run, float(x[j])) if reacted else None))
+    return out
+
+
+def plot_mission(runs, opt, outdir):
+    """条件どうしの比較。細い線がシャワー 1 本ずつ、太い線がその平均。"""
+    fig, ax = plt.subplots(figsize=(opt.width, opt.height))
+    rc = run_colors(runs)
+    entries, grounds = [], {}
+    for r in runs:
+        x, ids, prof = shower_profiles(r)
+        if prof is None:
+            continue
+        ground = float(ATM.depth(r.meta["obs_level"])) / cos_zenith(r)
+        grounds.setdefault(round(ground), []).append(r.label)
+        seen = x <= ground
+        x, prof = x[seen], prof[:, seen]
+        line = lambda y: np.where(y > 0, y, np.nan)
+        if len(ids) > 1:
+            for y in prof:
+                ax.plot(x, line(y), color=rc[r.label], lw=0.9, alpha=0.38, zorder=2)
+        mean = line(prof.mean(axis=0))
+        ax.plot(x, mean, color=rc[r.label], lw=2.6, label=r.label, zorder=3, solid_capstyle="round")
+        entries.append((x, mean, r.label, rc[r.label]))
+    if not entries:
+        plt.close(fig)
+        return None
+    ax.set_yscale("log")
+    ax.set_ylim(bottom=0.8)
+    ax.set_xlim(0, max(grounds) * 1.2)
+    for g, names in grounds.items():
+        ax.axvline(g, color=INK_3, lw=1.0, ls=(0, (4, 3)), zorder=1)
+        what = tr("ground", "地面") if len(grounds) == 1 else tr("ground", "地面") + f"\n{' / '.join(names)}"
+        ax.annotate(what, xy=(g, 0.985), xycoords=ax.get_xaxis_transform(), xytext=(-5, 0),
+                    textcoords="offset points", ha="right", va="top", color=INK_2, fontsize=9)
+    ax.grid(True, which="major", color=INK_3, alpha=0.18, lw=0.7)
+    ax.set_xlabel(tr("Slant depth $X$  (g/cm$^2$)", "通ってきた空気の量 $X$  (g/cm$^2$)"))
+    ax.set_ylabel(tr("Charged particles", "電気を持つ粒子の数"))
+    many = max(r.n_showers for r in runs) > 1
+    title_block(ax, tr("Shower development", "粒子の数の移り変わり"),
+                tr("thin: single showers,  thick: mean", "細い線はシャワー 1 本ずつ、太い線は平均") if many else "")
+    if len(entries) > 1:
+        # 地面の線と重ならないよう、凡例は枠の外（題の右）に置く
+        ax.legend(loc="lower right", bbox_to_anchor=(1.0, 1.0), ncol=len(entries), fontsize=9.5, labelcolor=INK_2)
+        end_labels(ax, entries, log_y=True)
+    fig.tight_layout()
+    return save(fig, opt, outdir, "shower_mission")
 
 
 # --------------------------------------------------------------------------
@@ -1227,7 +1306,7 @@ def main():
     kinds = [k.strip() for k in opt.plots.split(",") if k.strip()]
     if "all" in kinds:
         kinds = list(PLOT_KINDS)
-    bad = [k for k in kinds if k not in PLOT_KINDS]
+    bad = [k for k in kinds if k not in PLOT_KINDS + ["mission"]]   # mission は画面のミッション専用
     if bad:
         sys.exit(f"未知の図種別: {', '.join(bad)}（使えるのは {', '.join(PLOT_KINDS)},all）")
 
@@ -1269,6 +1348,7 @@ def main():
         "interactions": lambda: plot_interactions(runs, opt, outdir),
         "shower3d": lambda: plot_shower3d(runs, opt, outdir),
         "shower3d_full": lambda: plot_shower3d(runs, opt, outdir, full=True),
+        "mission": lambda: plot_mission(runs, opt, outdir),
     }
     for k in kinds:
         try:
@@ -1282,9 +1362,13 @@ def main():
             print(f"  [fail] {k}: {e.__class__.__name__}: {e}", file=sys.stderr)
 
     if opt.json:
+        facts = [run_facts(r) for r in runs]
+        if "mission" in kinds:
+            for f, r in zip(facts, runs):
+                f["each"] = shower_facts(r)
         print("---JSON---")
         print(json.dumps({"files": [os.path.basename(m) for m in made], "lang": LANG,
-                          "facts": [run_facts(r) for r in runs],
+                          "facts": facts,
                           "fixed_conditions": FIXED_CONDITIONS}, ensure_ascii=False))
     return 0 if made else 1
 

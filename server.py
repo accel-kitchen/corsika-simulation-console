@@ -12,6 +12,7 @@ Python 3 の標準ライブラリだけで動く（venv も pip も不要）。
 
 import errno
 import fcntl
+import hashlib
 import ipaddress
 import json
 import os
@@ -152,7 +153,8 @@ EASY_DIR = "plots_easy"
 EASY_VERSION = 1                       # 図や要点の中身を変えたら上げる（古いものは作り直す）
 EASY_PLOT_OPTIONS = {"plots": ["shower3d_full", "footprint", "long", "ldf"],
                      "species": ["photon", "em", "muon"], "lang": "ja"}
-EASY_LOCKS = {}                        # name -> Lock（同じ実行の図を二重に作らない）
+MISSION_VERSION = 1                    # 同じく、ミッションの比較図
+REPORT_LOCKS = {}                      # 出力先 -> Lock（同じ図を二重に作らない）
 
 LOCK = threading.Lock()
 RUNNING = {}          # name -> Popen（再起動前から動いていたものは AdoptedProcess）
@@ -941,31 +943,33 @@ def plottable_dirs(names):
     return dirs
 
 
-def easy_report(name):
-    """
-    かんたんモード用の図と要点の数値を返す。作ってあればそれを、無ければ作って返す。
-    画面を 2 つ開いていても 1 回しか作らないよう、実行ごとに順番に処理する。
-    """
+def wait_finished(name):
+    """計算が終わっていることを確かめる。まだなら BadRequest。"""
     check_name(name)
     for _ in range(30):
         with LOCK:
             busy = name in RUNNING or any(q["name"] == name for q in QUEUE)
-            gate = EASY_LOCKS.setdefault(name, threading.Lock())
         # 出力が書き終わっていれば、終了処理が済むまでの一瞬なので待つ
         if not busy or not output_complete(name):
             break
         time.sleep(0.1)
     if busy:
         raise BadRequest(f"{name}: まだ計算が終わっていません")
+
+
+def cached_report(outdir, version, plot_argv):
+    """
+    図と要点を作って report.json に残し、次からはそれを返す。
+    画面を 2 つ開いていても 1 回しか作らないよう、出力先ごとに順番に処理する。
+    """
+    with LOCK:
+        gate = REPORT_LOCKS.setdefault(str(outdir), threading.Lock())
     with gate:
-        run_dir = plottable_dirs([name])[0]
-        outdir = run_dir / EASY_DIR
         saved = read_json(outdir / "report.json")
-        if (isinstance(saved, dict) and saved.get("version") == EASY_VERSION
+        if (isinstance(saved, dict) and saved.get("version") == version
                 and all((outdir / f).exists() for f in saved.get("files", []))):
             return saved
-        argv = [str(VENV_PY), str(PLOT_SCRIPT), "--input-dir", str(run_dir), "--label", name,
-                "--output-dir", str(outdir), "--json", *build_plot_argv(EASY_PLOT_OPTIONS)]
+        argv = [str(VENV_PY), str(PLOT_SCRIPT), "--output-dir", str(outdir), "--json", *plot_argv]
         r = subprocess.run(argv, capture_output=True, text=True, timeout=600, cwd=str(C8))
         made = {}
         for line in r.stdout.splitlines():
@@ -977,11 +981,45 @@ def easy_report(name):
         if not made.get("files"):
             err = [l for l in r.stderr.splitlines() if l.strip() and "RadioProcess" not in l]
             raise BadRequest("図を作れませんでした: " + (err[-1] if err else "理由は不明です")[:300])
-        report = {"name": name, "version": EASY_VERSION, "lang": made.get("lang", "en"),
-                  "files": made["files"], "facts": (made.get("facts") or [{}])[0],
-                  "made": now_iso()}
+        report = {"version": version, "lang": made.get("lang", "en"), "files": made["files"],
+                  "facts": made.get("facts") or [{}], "made": now_iso()}
         write_json(outdir / "report.json", report)
         return report
+
+
+def easy_report(name):
+    """かんたんモード用の図と要点の数値を返す。作ってあればそれを、無ければ作って返す。"""
+    wait_finished(name)
+    run_dir = plottable_dirs([name])[0]
+    rep = cached_report(run_dir / EASY_DIR, EASY_VERSION,
+                        ["--input-dir", str(run_dir), "--label", name, *build_plot_argv(EASY_PLOT_OPTIONS)])
+    facts = rep["facts"]      # 以前の版が残した report.json では、一覧ではなく中身がそのまま入っている
+    return {**rep, "name": name, "facts": facts[0] if isinstance(facts, list) else facts}
+
+
+def mission_report(names, labels):
+    """
+    ミッションの比較図と、シャワー 1 本ごとの数値を返す。
+    labels は図に書く条件の名前。返り値の key は図を取りに行くときに使う。
+    """
+    if not isinstance(names, list) or not isinstance(labels, list) or not 1 <= len(names) <= 4 \
+            or len(names) != len(labels):
+        raise BadRequest("比べる実行の指定が不正です")
+    if any(not isinstance(t, str) or not re.fullmatch(r"[^\x00-\x1f$\\\\]{1,24}", t) for t in labels):
+        raise BadRequest("条件の名前が不正です")
+    if len(set(labels)) != len(labels):
+        raise BadRequest("条件の名前が重なっています")
+    for n in names:
+        wait_finished(n)
+    argv, dirs = [], plottable_dirs(names)
+    for d, t in zip(dirs, labels):
+        argv += ["--input-dir", str(d), f"--label={t}"]
+    # 同じ名前で計算し直したときに古い図を出さないよう、出力の時刻も目印に入れる
+    stamp = [(d / "summary.yaml").stat().st_mtime_ns for d in dirs]
+    key = hashlib.sha256(json.dumps([names, labels, stamp]).encode()).hexdigest()[:16]
+    rep = cached_report(RUNS / ".compare" / f"mission_{key}", MISSION_VERSION,
+                        [*argv, "--plots", "mission", "--lang", "ja"])
+    return {**rep, "key": key}
 
 
 def make_plots(names, opts, outdir_name=None, labels=None):
@@ -1435,6 +1473,9 @@ class Handler(BaseHTTPRequestHandler):
                     check_name(name)
                     return self.send_file(base / fn)
                 return self.send_file(base / fn)
+            m = re.match(r"^/api/missions/([0-9a-f]{16})/shower_mission\.png$", p)
+            if m:
+                return self.send_file(RUNS / ".compare" / f"mission_{m.group(1)}" / "shower_mission.png")
             m = re.match(r"^/api/runs/([^/]+)/easy/([^/]+)$", p)
             if m:
                 name, fn = m.group(1), m.group(2)
@@ -1491,6 +1532,8 @@ class Handler(BaseHTTPRequestHandler):
             m = re.match(r"^/api/runs/([^/]+)/plot$", p)
             if m:
                 return self.send_json(make_plots([m.group(1)], body.get("options")))
+            if p == "/api/missions/report":
+                return self.send_json(mission_report(body.get("names"), body.get("labels")))
             m = re.match(r"^/api/runs/([^/]+)/easy$", p)
             if m:
                 return self.send_json(easy_report(m.group(1)))

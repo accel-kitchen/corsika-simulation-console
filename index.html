@@ -63,6 +63,19 @@
 <!-- ================= かんたん ================= -->
 <main class="easy" id="view-easy" hidden>
   <div class="col">
+    <div class="switch emode" id="e-mode" role="group" aria-label="進め方">
+      <button type="button" data-mode="free" aria-pressed="true">自分で選ぶ</button>
+      <button type="button" data-mode="mission" aria-pressed="false">ミッション</button>
+    </div>
+    <form class="card" id="m-form" autocomplete="off" hidden>
+      <p class="lead">問いを選んで、結果を予想してみましょう。条件をそろえて計算し、結果を並べて確かめます。</p>
+      <fieldset><legend>1. どの問いに挑戦しますか</legend><div class="chips c2" id="m-list"></div></fieldset>
+      <fieldset><legend>2. どうなると思いますか</legend>
+        <p class="mq" id="m-question"></p><p class="cap" id="m-same"></p>
+        <div class="chips c2" id="m-guess"></div></fieldset>
+      <button type="submit" class="btn primary big" id="m-run" disabled>計算して確かめる</button>
+      <p class="msg" id="m-msg" role="alert"></p>
+    </form>
     <form class="card" id="e-form" autocomplete="off">
       <p class="lead">宇宙から高いエネルギーの粒子が飛び込むと、空気とぶつかって粒子がどんどん増えます。これを空気シャワーといいます。条件を選んで、起こしてみましょう。</p>
       <fieldset><legend>1. 何を飛び込ませますか</legend><div class="chips c3" id="e-primary"></div></fieldset>
@@ -89,6 +102,14 @@
   </div>
 
   <div class="col">
+    <section class="card" id="m-result" hidden>
+      <div class="card-h">
+        <h2 id="m-title">結果</h2>
+        <button type="button" class="btn small danger" id="m-cancel" hidden>中止</button>
+      </div>
+      <p id="m-say" role="status"></p>
+      <div id="m-body"></div>
+    </section>
     <section class="card" id="e-result">
       <div class="card-h">
         <h2 id="e-title">結果</h2>
@@ -462,5 +483,6 @@
 <script src="assets/options.js"></script>
 <script src="assets/app.js"></script>
 <script src="assets/easy.js"></script>
+<script src="assets/missions.js"></script>
 </body>
 </html>

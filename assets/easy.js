@@ -38,6 +38,7 @@
     current: null,        // 右側に出している実行
     launched: null,       // この画面から最後に始めた実行
     starting: false, reports: {}, loading: new Set(), errors: {},
+    mode: "free",         // free: 自分で選ぶ / mission: ミッション（missions.js）
     pace: {},             // 本数の進み方から出した、全体の秒数
     log: { name: null, offset: 0, busy: false },
   };
@@ -57,6 +58,16 @@
     $("#view-detail").hidden = isEasy;
     $$("#view-switch button").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.view === view)));
     if (isEasy) render();
+  }
+
+  /** 「ミッション」と「自分で選ぶ」の切り替え。どちらも、かんたんモードの中の画面。 */
+  function setMode(mode) {
+    easy.mode = mode; store.set("c8-easy-mode", mode);
+    const mission = mode === "mission";
+    $("#m-form").hidden = $("#m-result").hidden = !mission;
+    $("#e-form").hidden = $("#e-result").hidden = mission;
+    $$("#e-mode button").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.mode === mode)));
+    render();
   }
 
   // ------------------------------------------------------------ 質問
@@ -163,6 +174,12 @@
     render();
   }
 
+  /** 1 件の実行の結果を「自分で選ぶ」側で開く。 */
+  function openRun(name) {
+    show(name); setMode("free");
+    $("#e-result").scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
   /** 計算が終わった実行の図と要点を受け取る。無ければサーバが作る（数秒）。 */
   async function loadReport(name) {
     if (easy.loading.has(name)) return;
@@ -184,7 +201,7 @@
     const ground = f.ground_total == null ? "" : `<div class="fact"><h3>地表に届いた粒子 ${avg}</h3>
       <p class="big">${count(f.ground_total)} <small>個</small></p>
       ${f.ground_total > 0 ? `<ul class="split">${parts}</ul>` : `<p class="cap">増えた粒子は、地表に届く前にすべて止まりました。エネルギーを上げると届きやすくなります。</p>`}</div>`;
-    const peak = f.xmax_height_km == null ? "" : `<div class="fact"><h3>粒子が最も多くなった高さ ${avg}</h3>
+    const peak = f.xmax_height_km == null ? "" : `<div class="fact"><h3>粒子が最も多くなった高さ ${f.showers > 1 ? `<span class="muted">全部を平均した線の頂上</span>` : ""}</h3>
       <p class="big">${f.xmax_height_km.toFixed(1)} <small>km</small></p>
       <p class="cap">この高さまで増え、そこから下では減っていきます。</p></div>`;
     return `<div class="facts">${ground}${peak}</div>`;
@@ -256,12 +273,21 @@
   }
 
   function renderRecent() {
-    const runs = state.runs.filter(r => r.console).slice(0, 8);
-    $("#e-recent-card").hidden = !runs.length;
-    setHTML($("#e-recent"), runs.map(r => {
-      const t = new Date(r.started), when = isNaN(t) ? "" : t.toLocaleString("ja-JP", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
-      return `<li><button type="button" data-name="${esc(r.name)}"${r.name === easy.current ? ' aria-current="true"' : ""}>
-        <b>${esc(describe(r))}</b><small>${when}${r.status === "done" ? "" : ` ・${C8.statusLabel(r.status)}`}</small></button></li>`;
+    const M = window.C8Missions, seen = new Set(), items = [];
+    for (const r of state.runs) {
+      if (!r.console) continue;
+      const key = M?.groupKey(r.name), g = key && M.group(key);
+      if (!g) { items.push({ attr: `data-name="${esc(r.name)}"`, now: easy.mode === "free" && r.name === easy.current, title: describe(r), started: r.started, status: r.status }); continue; }
+      if (seen.has(key)) continue;   // ミッションは 1 組を 1 行にまとめる
+      seen.add(key);
+      items.push({ attr: `data-mission="${esc(key)}"`, now: easy.mode === "mission" && key === M.current(), title: `ミッション: ${g.m.title}`, started: g.started,
+        status: g.status === "active" ? "running" : g.status });
+    }
+    $("#e-recent-card").hidden = !items.length;
+    setHTML($("#e-recent"), items.slice(0, 8).map(x => {
+      const t = new Date(x.started), when = isNaN(t) ? "" : t.toLocaleString("ja-JP", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
+      return `<li><button type="button" ${x.attr}${x.now ? ' aria-current="true"' : ""}>
+        <b>${esc(x.title)}</b><small>${when}${x.status === "done" ? "" : ` ・${x.status === "missing" ? "そろっていません" : C8.statusLabel(x.status)}`}</small></button></li>`;
     }).join(""));
   }
 
@@ -292,11 +318,14 @@
     if (document.body.dataset.view !== "easy") return;
     if (!easy.current && state.runs.length) {
       // 開き直したとき: 計算中のもの → 前に見ていたもの、の順で戻す
-      const back = state.runs.find(r => r.console && isActive(r)) || findRun(store.get("c8-easy-run"));
+      const M = window.C8Missions, free = r => !M?.groupKey(r.name);
+      const back = state.runs.find(r => r.console && isActive(r) && free(r)) || findRun(store.get("c8-easy-run"));
       if (back) { if (isActive(back)) easy.launched = back.name; easy.current = easy.log.name = back.name; }
     }
-    renderForm(); renderResult(); renderRecent();
-    if (isActive(findRun(easy.current))) pollLog();
+    if (easy.mode === "mission") window.C8Missions?.render();
+    else { renderForm(); renderResult(); }
+    renderRecent();
+    if (easy.mode === "free" && isActive(findRun(easy.current))) pollLog();
   }
 
   buildForm();
@@ -310,14 +339,17 @@
   $("#e-detail").addEventListener("click", () => { store.set("c8-view", "detail"); setView("detail"); C8.showRun(easy.current); });
   $("#e-result-body").addEventListener("click", e => { if (e.target.id === "e-retry") { delete easy.errors[easy.current]; render(); } });
   $("#e-recent").addEventListener("click", e => {
-    const b = e.target.closest("button[data-name]"); if (!b) return;
-    show(b.dataset.name);
-    $("#e-result").scrollIntoView({ behavior: "smooth", block: "start" });
+    const b = e.target.closest("button"); if (!b) return;
+    if (b.dataset.mission) { window.C8Missions.open(b.dataset.mission); setMode("mission"); $("#m-result").scrollIntoView({ behavior: "smooth", block: "start" }); }
+    else openRun(b.dataset.name);
   });
+  $("#e-mode").addEventListener("click", e => { const b = e.target.closest("button[data-mode]"); if (b) setMode(b.dataset.mode); });
   $("#e-logbox").addEventListener("toggle", pollLog);
   setInterval(() => { if (document.body.dataset.view === "easy") tick(); }, 1000);
 
   // サーバなしで開いたときは計算できないので、コマンドを作れる「くわしい」を出す
+  // ミッションの画面は、部品を受け取った missions.js が読み込まれてから出す
+  window.C8Easy = { render, openRun, setHTML, store, isActive, findRun, count, paceClass, blocked, BOOT_SEC };
   setView(C8.IS_FILE ? "detail" : store.get("c8-view") === "detail" ? "detail" : "easy");
-  window.C8Easy = { render };
+  document.addEventListener("DOMContentLoaded", () => setMode(store.get("c8-easy-mode") === "mission" && window.C8Missions ? "mission" : "free"));
 })();
