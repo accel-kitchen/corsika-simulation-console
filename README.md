@@ -173,5 +173,5 @@ CORSIKA 8 は開発が続いている beta です。**バージョンによっ�
 
 ## ライセンス
 
-未定です。CORSIKA 8 本体は BSD 3-Clause、同梱の FLUKA は独自ライセンスですが、
-このリポジトリのコードにはまだライセンスを付けていません。
+このリポジトリのコードは [MIT License](LICENSE) です（© 2026 Accel Kitchen LLC）。
+CORSIKA 8 本体（BSD 3-Clause）と、コンテナに同梱の FLUKA（独自ライセンス）は含みません。それぞれの条件に従ってください。
