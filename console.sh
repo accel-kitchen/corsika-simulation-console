@@ -205,8 +205,9 @@ cmd_update() {
   fi
 
   if find_server; then
-    # 取り込んだばかりの新しい console.sh に続きを任せる
-    is_stale && exec bash "$DIR/console.sh" restart
+    # 取り込んだばかりの新しい console.sh に続きを任せる。
+    # 起動した直後の更新は時刻では見分けられないので、server.py が変わったかどうかも見る
+    if is_stale || ! git diff --quiet "$old" HEAD -- server.py; then exec bash "$DIR/console.sh" restart; fi
     echo "動いているコンソールも最新です: $(url)"
   else
     echo "コンソールは動いていません。./console.sh で起動できます。"
